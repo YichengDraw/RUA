@@ -1,0 +1,115 @@
+# RUA architecture
+
+[Quickstart](../README.md#5-minute-quickstart) · [Benchmark protocol](BENCHMARKS.md) · [Driver guide](#writing-a-robot-driver) · [Roadmap](../ROADMAP.md)
+
+A shelf transfer illustrates the two entry points. Give [`UniversalGraspPlaceEngine`](../rua/engine.py) a robot description, a live device and a target. It selects a grasp, checks that the same grasp can reach the shelf and executes the transfer. To let an agent change the destination during approach, give [`Session`](../rua/sdk.py) the same device and `engine.registry()`. The session owns the command loop while a provider generates a replacement program.
+
+## Module map and two-zone firewall
+
+The v0.2.1 package contains **58 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
+
+| Zone | Files | Responsibility |
+| --- | ---: | --- |
+| 1 · [Package root](../rua/__init__.py) | 18 | Public API, shared types, engine entry point, session, program, pipeline, events, registry, CLI and receipts |
+| 1 · [hal](../rua/hal/__init__.py), [providers](../rua/providers/__init__.py) | 3 + 5 | Sensor contract, offline device, planner protocol, mock, HTTP and CLI transports |
+| 1 · [primitives](../rua/primitives/__init__.py) except `manipulation.py` | 3 | Policy contracts, registry and basic joint, hold and jaw actions |
+| 2 · [morphology](../rua/morphology/__init__.py), [calibration](../rua/calibration/__init__.py) | 4 + 3 | Robot topology, kinematics, actuator identification and camera fitting |
+| 2 · [perception](../rua/perception/__init__.py), [grasp](../rua/grasp/__init__.py) | 4 + 3 | Scene reconstruction, object queries, grasp and placement candidates |
+| 2 · [planning](../rua/planning/__init__.py), [recovery](../rua/recovery/__init__.py), [manipulation](../rua/primitives/manipulation.py) | 3 + 3 + 1 | Paths, event detection, retries and shared action state |
+| 2 · [sim](../rua/sim/__init__.py), [hardware](../rua/hardware/__init__.py) | 4 + 4 | MuJoCo, ManiSkill, sensor noise, device bridges and safety limits |
+
+**Zone 1** directly imports only standard-library modules, NumPy and RUA modules. [Package exports](../rua/__init__.py) resolve lazily. Importing `rua` or using the offline session requires only NumPy. Selecting the full engine pulls in Zone 2 geometry modules, some of which import SciPy at module load.
+
+**Zone 2** has per-package dependency lists. Load simulator, vision-model and device SDKs inside the functions that need them. Morphology can read a compiled robot model at setup. Perception, grasp, planning, recovery and calibration cannot import the simulator. The checks also flag known privileged fields and APIs, dynamic code execution, private constants, credential removal and adapter filename forks.
+
+The static checks work together with the runtime interface. The [benchmark wrapper](../benchmarks/baselines.py) passes observations and commands, while a separate [auditor](../benchmarks/auditor.py) reads physical truth. Keep contact extrema, simulator masks, object poses and cloned rollouts out of the policy. The labelled Tier-C oracle is an evaluation-only exception.
+
+## From a robot description to a tool frame
+
+1. **Split arm and hand.** [`MorphologyAnalyzer`](../rua/morphology/analyzer.py) walks active joint paths. Their shared prefix ends at the lowest common ancestor (LCA) of the finger branches. This gives the serial arm and candidate hand joints. A single chain needs an extra terminal-joint check. `from_urdf` returns one morphology and `from_mjcf` returns a list of independent arm morphologies.
+2. **Measure the jaw.** The MJCF sweep samples nine actuator fractions, including coupled or tendon-driven motion. [Hand analysis](../rua/morphology/hand.py) tracks opposing collision patches on different fingers. Relative travel gives the closing axis. Projected inner surfaces give the aperture and contact region. The hand frame locates the tool centre point (TCP) relative to the wrist.
+3. **Find the opposing digit.** With four or more digits, remove each root in turn and fit the remaining knuckle row by singular value decomposition (SVD). The best-aligned remaining row identifies the isolated thumb candidate. With three digits any two roots define a line, so the classifier uses root spacing and opposing motion.
+4. **Predict geometry.** [Forward kinematics](../rua/morphology/kinematics.py) maps measured joints to link poses, capsule approximations and the TCP. Calibration, self-masking and clearance checks share this robot geometry.
+
+## Online calibration
+
+**Channel identification.** If a positive command on one port moves another joint backwards, the controller needs both a permutation and a sign. [`OnlineActuatorCalibrator`](../rua/calibration/actuators.py) can construct zero-mean probe sequences from a discrete cosine transform (DCT) basis. With three basis vectors, each channel gets a distinct direction on the unit sphere $S^2$. It matches encoder traces to probes by maximum absolute correlation under a one-to-one assignment, then estimates sign, gain and lag. `OnlineWiringWatcher` checks subsequent responses. The [G1 protocol](BENCHMARKS.md#g1-cross-embodiment) uses explicit positive and negative channel probes with the response fitter.
+
+**Markerless camera pose.** [`SelfCalibCamera`](../rua/calibration/camera.py) pairs depth frames with encoder readings from several arm poses. A robust table-plane fit separates static support from moving links. With an initial camera pose and intrinsics it can fit link motion against the table reference. The general path uses iterative closest point (ICP) registration against forward-kinematic link capsules, downweighting depth outliers and optionally refining focal length. The output is a camera transform, intrinsics and a residual. Wrist calibration estimates the camera-to-wrist mount across poses.
+
+Use `engine.calibrate_actuators(...)` and `engine.calibrate_fixed_camera(...)` when the corresponding mapping needs estimation. Calibration moves the robot. Keep probe motions within the device's operating envelope.
+
+## From depth to a grasp and a destination
+
+[`ScenePerceiver`](../rua/perception/scene.py) projects valid depths into a common frame. [Point-cloud processing](../rua/perception/pointcloud.py) removes robot points, filters noise, estimates the support plane and groups connected 3D points, optionally splitting edges by perceptual colour distance in CIELAB. Each cluster yields geometry, normals and an oriented bounding box. [`OpenVocabGrounder`](../rua/perception/vfm.py) resolves queries using colour, shape and spatial relations. An optional vision-language model can score image crops. Geometry remains available when the model is disabled or unavailable.
+
+A pose in $SE(3)$ specifies a position and a rotation. [`GraspSynthesizer`](../rua/grasp/grasp_synth.py) samples opposing contacts, top, side and rim pinches, and enclosing multi-finger grasps. It checks aperture and the volume swept by the approaching hand. The engine tests inverse kinematics for candidate grasps **and** their destinations before committing to a transfer.
+
+[`PlaceSynthesizer`](../rua/grasp/place_synth.py) preserves the tool pose relative to the grasped object. Let $O_g$ and $O_p$ be the object's world poses at grasp and placement, and $G_g$ the tool's world pose at grasp. The target tool pose is
+
+$$
+G_p = O_p\,O_g^{-1}\,G_g .
+$$
+
+$O_g^{-1}G_g$ expresses the tool in the object's frame. Applying $O_p$ moves the same grasp to the target. This assumes the object stays fixed in the hand.
+
+| Mode | Geometric constraint |
+| --- | --- |
+| `upright` | Choose a stable orientation and support height at the target |
+| `stack` | Fit the object footprint on another object's top |
+| `pack` | Search for unoccupied space inside a container, accounting for the rim |
+| `insert` | Match the projected footprint to the opening and check insertion clearance |
+| `support` | Find an elevated surface with space for entry and retreat under a ceiling |
+| `hold` | The engine moves the grasped object to an XYZ goal and maintains closure. This is a separate delivery mode from the five release modes. |
+
+## Motion and recovery
+
+[`ESDFBuilder`](../rua/planning/esdf.py) voxelizes obstacles and the table. Its 3D Euclidean signed distance field (ESDF) gives the distance to occupied or free space. [`MotionPlanner`](../rua/planning/planner.py) checks joint limits, link capsules, self-collision and any attached-object radius along the motion.
+
+The planner first tests a direct joint path. When blocked, RRT-Connect grows two search trees from the start and goal until they meet. Shortcutting removes unnecessary bends. CHOMP-lite smooths the path using clearance gradients. The planner rechecks the resampled path and can return to the verified tree path if smoothing loses clearance. The result includes waypoints, minimum clearance, planner identity and success.
+
+**Two clocks.** In the audited MuJoCo loop, the simulator advances at 500 Hz and the controller acts at 20 Hz. Each command spans 25 substeps. The monitor receives sensor updates at control ticks. The fast path keeps issuing commands during provider requests. [G3](BENCHMARKS.md#g3-live-recovery) reports simulation time to the first matching alarm. [G4](BENCHMARKS.md#g4-live-agent) measures wall time from request dispatch.
+
+[`DisturbanceMonitor`](../rua/recovery/monitor.py) combines jaw motion, encoder tracking, available effort and changes in visual references. [`RecoveryStrategy`](../rua/recovery/engine.py) keeps the current phase, retry count and recovery outcome in a shared skill context and receipt.
+
+| Signal | Local response |
+| --- | --- |
+| Slip | Tighten the grasp before resuming the carry |
+| Drop | Open, retract, re-sense and return to approach |
+| Obstruction | Back off and request a new path |
+| Camera or motor fault | Refit the camera while holding or probe the actuator routing |
+| Retry budget exhausted | Hold and signal escalation to the caller |
+
+The G3 runner fixes the pinch and wrist orientation, adds a sensor-based target reacquisition step after a knock and controls the single retry. Those results apply to that configuration.
+
+## Bounded programs and live amendments
+
+A `PlannerProvider` returns program text. [`program.py`](../rua/program.py) interprets an allowlisted Python syntax subset as a domain-specific language (DSL). The source limit is 16 KiB, the tree limit is 4,096 nodes, the interpreter budget is 8,192 operations and a plan has 1–256 commands. Registered Python policies and drivers are trusted application code.
+
+[`Pipeline`](../rua/pipeline.py) checks symbolic arguments, numeric bounds, integer fields and required capabilities before swapping the queue. Its HAL-free helper `validate_source()` runs inside the off-HAL planning worker (`Session(..., compile_retries=1)`), feeding line-numbered compiler diagnostics back to the provider within the same request deadline while the robot holds live standby. [`EventPolicy`](../rua/events.py) invokes `on_event(event, state, params)` with the current observation-derived state and resolved settings. A valid local replacement takes effect as a unit. If the hook returns no commands, the session can request a new plan. The provider worker handles generation and the run thread owns device commands.
+
+The default registry exposes `hold`, `move_joint` and `grip`. `engine.registry()` also exposes `sense`, `calibrate`, `move_pose`, `grasp`, `place` and `recover` through [`ManipulationRuntime`](../rua/primitives/manipulation.py). For example, the [G4 application](../benchmarks/gauntlet4_agent_dx.py) binds the red object and left zone before executing a program like this one.
+
+```python
+sense()
+grasp("red", squeeze_mm=3)
+place("left", clearance_mm=18)
+```
+
+To add an action, register a class with a [`PrimitiveSpec`](../rua/primitives/base.py), configure each invocation in `bind(hal, params)` and return one `ControlOutput` from `step(obs, context)`. The host sends the final command even when its `done` flag is true. Inspect `registry.describe()` to see what an agent can tune.
+
+## Writing a robot driver
+
+1. Implement [`RobotHAL`](../rua/hal/contract.py) with `capabilities`, `reset(*, seed=None)`, `observe()`, `step(action, *, mode="joint_pos")` and `close()`. Advertise actual action modes, sensor availability, arm count and degrees of freedom. A live session requires `live_physics=True`.
+2. Return immutable `RobotObservation` snapshots with monotonic nanosecond timestamps. Keep the same joint order for position `q`, velocity `dq` and optional effort. Convert angular channels to radians and jaw separation to metres. Expose a `gripper_width_index` only for a compatible command channel.
+3. Provide `CameraFrame` data as aligned `uint8` RGB and `float32` metric depth. Encode missing returns as zero. The optional 3 × 3 intrinsics describe projection. The 4 × 4 extrinsics map **camera to world** or **camera to wrist**. Keep acquisition timestamps at or before the observation time.
+4. Configure [`SafetyLimits`](../rua/hardware/safety.py) per device. [`LeRobotHAL`](../rua/hardware/lerobot_hal.py) and [`ROS2HAL`](../rua/hardware/ros2_hal.py) already inherit `SafetyWatchdog`. For a custom driver return `SafetyWatchdog(driver, limits=limits, fk_fn=fk)`. Effort checks need measurements and limits. Workspace checks need forward kinematics and bounds. The software heartbeat runs on calls to `observe` and `step`. Keep an independent device stop available if the host stops responding.
+5. Register a factory locally with `@rua.register_hal("bench_arm")` or publish it under `[project.entry-points."rua.adapters"]`. [`rua.list_hals()`](../rua/registry.py) lists names without loading every driver. Pass device settings to `rua.make_hal(...)` and give the resulting instance to `Session`, which closes it and the provider on exit.
+
+The [hardware tests](../tests/unit/test_sim_hardware.py) use test devices and transports. Check observation units, direction, jaw scale, latency and watchdog trips before enabling trajectories on a physical bench. The [roadmap](../ROADMAP.md) tracks hardware validation.
+
+```sh
+python -m pip install -e '.[test]'
+python -m pytest -q tests/unit/test_hygiene.py tests/unit/test_hal_contract.py tests/unit/test_sim_hardware.py
+python -m pytest -q
+```

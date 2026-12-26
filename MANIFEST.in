@@ -1,0 +1,7 @@
+prune archive
+prune build
+include README.md
+recursive-include tests/unit *.py
+global-exclude *.py[cod]
+
+include examples/live_events.py

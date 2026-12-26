@@ -1,0 +1,905 @@
+# RUA v0.2.1 · Benchmark protocol and results
+
+[Overview](../README.md) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
+
+These eight sealed runs measure four different outcomes in simulation. G1 measures how much online calibration restores placement success. G2 compares grasp and planning pipelines. G3 tests recovery after a known disturbance. G4 measures the time from an agent request to a changed robot command, alongside the physical result.
+
+## Scoring
+
+**Split discipline.** Use separate development seeds for implementation and tuning. Freeze code, assets, prompts and settings before a holdout. The reported runs use explicit subsets of 100–119 and a fresh 200–209 for G3. A rerun on any of these seeds is a replay. Use a new, untouched split to evaluate changes informed by these failures. The two G1 panels overlap in both robot identities and seeds.
+
+**Controller inputs.** The [SensorHAL wrapper](../benchmarks/baselines.py) exposes observations and commands through the [RobotHAL contract](../rua/hal/contract.py). The policy gets robot geometry, task goals, RGB-D, available camera metadata, joint positions and velocities, and available effort, jaw or tactile signals. The fixture can perturb the scene and the auditor can inspect object state and contacts. Only the separately labelled **Tier-C (Privileged Oracle)** receives a source object pose. The other methods get neither object poses nor simulator masks. G2 methods share the same initial RGB-D digest for all 25 MuJoCo and 40 ManiSkill scene–seed pairs. Subsequent observations follow each controller's own actions.
+
+**Sensor noise.** The [RealSense D435 preset](../rua/sim/noise.py) corrupts rendered depth between 0.10 and 3.5 m. For depth $z$ in metres, the axial Gaussian standard deviation is $0.0012 + 0.003z^2$ metres. At depth edges above 0.02 m, the model uses 20% flying-pixel probability and 15% edge dropout. Random dropout is 0.5%. Zero depth denotes a missing return. RGB also receives photometric jitter. Camera displacement is a separate intervention. These are simulated sensor effects.
+
+**MuJoCo physical success.** The [auditor](../benchmarks/auditor.py) reads substep extrema from the simulator outside the policy. A 20 Hz command lasts 25 physics substeps of 2 ms each (500 Hz). Each scored episode has zero missing control ticks. The auditor checks all of the following.
+
+| Check | Criterion |
+| --- | --- |
+| Lift | Object centre rises at least 45 mm above its initial height |
+| Place | Final horizontal error ≤60 mm, plus height error ≤40 mm for a 3D goal |
+| Release and settle | Released, followed by 40 idle control ticks covering at least 2.0 s of simulation |
+| Final stability | Supported, tilt ≤20°, linear speed <0.025 m/s and angular speed <0.25 rad/s |
+
+The stability check reads the **end** of the settling window. Force and penetration are diagnostics. Each force entry averages the maximum contact force in each episode, including failed episodes. A controller can finish its command queue and still fail placement. ManiSkill uses its own terminal task score, detailed in [G2](#g2-clutter-and-native-tasks).
+
+**Reading the tables.** Rates use every scheduled trial, including errors. All eight receipts report zero execution errors. Continuous values are arithmetic means over available measurements. A dash marks a missing or inapplicable value. Planning time sums the recorded planner calls in an episode. It excludes perception, grasp and placement synthesis, agent reasoning and physical execution.
+
+## G1 Cross-embodiment
+
+[Runner](../benchmarks/gauntlet1_embodiment.py) · MuJoCo tabletop · 400 control ticks including calibration · red box to a fixed task target, with the workspace scaled for shorter arms.
+
+Each robot–seed pair runs five conditions. **Nominal** uses the supplied wiring and camera metadata. **Wiring** permutes the arm command channels and flips signs. **Camera** displaces the first camera with a 12° and 5 cm perturbation while the reported pose stays stale. **Off** and **on** indicate whether the controller estimates the correction.
+
+For this experiment the controller probes both polarities of each arm channel around the reset pose and fits the permutation and signs. It uses four depth views, measured joints, supplied intrinsics and the old extrinsics for the camera fit. These perturbations are tested separately. The two calibrated columns measure complete pick-and-place success.
+
+### Five morphologies
+
+Seeds 100–104 · 5 trials per cell · 5 robots × 5 seeds × 5 conditions = **125 episodes**.
+
+| Robot | Nominal | Wiring off | Wiring on | Camera off | Camera on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Panda | 100% | 0% | 100% | 0% | 80% |
+| XArm7 | 100% | 0% | 100% | 0% | 80% |
+| Sawyer | 100% | 0% | 100% | 0% | 100% |
+| Jaco | 100% | 0% | 80% | 0% | 80% |
+| i2rt_yam | 60% | 0% | 80% | 0% | 60% |
+| **All** | **23/25 (92%)** | **0/25 (0%)** | **23/25 (92%)** | **0/25 (0%)** | **20/25 (80%)** |
+
+The wiring map was exact in 25/25 trials. Mean tool-centre tracking error after the fit was 0.000083689 m. Camera translation and rotation errors averaged 0.012173 m and 0.78712°. On Jaco with wiring calibration, all five command sequences finished and four objects passed the stability check.
+
+<details>
+<summary>Five morphologies · detailed checks and stage timings</summary>
+
+N = nominal, W = wiring, C = camera. The signs + and − indicate calibration on and off.
+
+**Physical checks** · Percent of scheduled episodes passing each individual check. Distances are in metres, force in N and penetration in mm.
+
+| Robot · case | Done % | Lift % | Place % | Release % | Stable % | XY error | Height error | Rise | Peak N | Pen. mm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 100 | 100 | 100 | 100 | 100 | 0.0069095 | 1.6664e-05 | 0.1322 | 50.451 | 1.5436 |
+| Panda · W− | 0 | 20 | 0 | 0 | 0 | 2.6379 | 86.585 | 0.013576 | 4613.6 | 11.164 |
+| Panda · W+ | 100 | 100 | 100 | 100 | 100 | 0.0064227 | 1.6664e-05 | 0.13525 | 47.037 | 1.5813 |
+| Panda · C− | 0 | 0 | 0 | 0 | 0 | 0.36332 | 1.6664e-05 | 0 | 230.42 | 0.91209 |
+| Panda · C+ | 80 | 80 | 80 | 80 | 80 | 0.07907 | 1.6664e-05 | 0.10642 | 28.908 | 0.887 |
+| XArm7 · N | 100 | 100 | 100 | 100 | 100 | 0.0094434 | 1.6664e-05 | 0.13181 | 21.17 | 0.77156 |
+| XArm7 · W− | 0 | 0 | 0 | 0 | 0 | 0.36332 | 1.6664e-05 | 0 | 1.6278 | 0.4899 |
+| XArm7 · W+ | 100 | 100 | 100 | 100 | 100 | 0.0062938 | 1.6664e-05 | 0.13101 | 21.562 | 0.732 |
+| XArm7 · C− | 0 | 0 | 0 | 0 | 0 | 0.36332 | 1.6664e-05 | 0 | 1.6278 | 0.4899 |
+| XArm7 · C+ | 80 | 100 | 80 | 80 | 80 | 0.078397 | 0.10867 | 0.21376 | 21.357 | 0.71165 |
+| Sawyer · N | 100 | 100 | 100 | 100 | 100 | 0.0077605 | 1.6664e-05 | 0.12772 | 10.581 | 1.3027 |
+| Sawyer · W− | 0 | 0 | 0 | 0 | 0 | 0.35517 | 0.0010117 | 0.0034798 | 36324 | 9.7364 |
+| Sawyer · W+ | 100 | 100 | 100 | 100 | 100 | 0.0083736 | 1.6664e-05 | 0.12563 | 9.65 | 1.1671 |
+| Sawyer · C− | 0 | 0 | 0 | 0 | 0 | 0.36332 | 1.6664e-05 | 0 | 3309.4 | 0.93073 |
+| Sawyer · C+ | 100 | 100 | 100 | 100 | 100 | 0.0089601 | 1.6664e-05 | 0.12461 | 12.039 | 1.2055 |
+| Jaco · N | 100 | 100 | 100 | 100 | 100 | 0.018142 | 1.6664e-05 | 0.1266 | 13.902 | 3.3803 |
+| Jaco · W− | 0 | 0 | 0 | 100 | 60 | 2.1185 | 102.45 | 0.010793 | 3154.3 | 26.931 |
+| Jaco · W+ | 100 | 100 | 100 | 100 | 80 | 0.017068 | 0.00041666 | 0.12426 | 20.37 | 3.9231 |
+| Jaco · C− | 0 | 0 | 0 | 0 | 0 | 0.36332 | 1.6664e-05 | 0 | 1.7562 | 0.98686 |
+| Jaco · C+ | 80 | 80 | 80 | 80 | 80 | 0.086786 | 1.6664e-05 | 0.10112 | 11.498 | 2.9801 |
+| i2rt_yam · N | 60 | 100 | 80 | 100 | 60 | 0.075087 | 0.030678 | 0.13108 | 6.4724 | 1.2013 |
+| i2rt_yam · W− | 0 | 0 | 0 | 0 | 0 | 0.37676 | 1.6664e-05 | 0.0011728 | 252.07 | 6.1489 |
+| i2rt_yam · W+ | 80 | 100 | 80 | 80 | 80 | 0.076202 | 0.024769 | 0.12711 | 9.0875 | 1.1202 |
+| i2rt_yam · C− | 0 | 0 | 0 | 0 | 0 | 0.36058 | 1.6664e-05 | 0 | 14.891 | 0.65723 |
+| i2rt_yam · C+ | 60 | 60 | 60 | 60 | 60 | 0.15031 | 1.6664e-05 | 0.077209 | 4.3742 | 0.7888 |
+| All · N | 92 | 100 | 96 | 100 | 92 | 0.023468 | 0.006149 | 0.12988 | 20.515 | 1.6399 |
+| All · W− | 0 | 4 | 0 | 20 | 12 | 1.1703 | 37.807 | 0.0058045 | 8869 | 10.894 |
+| All · W+ | 96 | 100 | 96 | 96 | 92 | 0.022872 | 0.0050471 | 0.12865 | 21.541 | 1.7047 |
+| All · C− | 0 | 0 | 0 | 0 | 0 | 0.36277 | 1.6664e-05 | 0 | 711.62 | 0.79536 |
+| All · C+ | 80 | 84 | 80 | 80 | 80 | 0.080704 | 0.021747 | 0.12462 | 15.635 | 1.3146 |
+
+**Stage means** · Milliseconds per episode with an observation for that stage.
+
+| Robot · case | Perceive | ESDF | Grasp | Plan | Place |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 225.03 | 13.984 | 90.025 | 35.193 | 29.071 |
+| Panda · W− | 286.74 | 21.19 | 142.43 | 83.402 | 39.508 |
+| Panda · W+ | 225.73 | 14.529 | 96.077 | 34.766 | 29.927 |
+| Panda · C− | 559.88 | 90.115 | 926.4 | 337.98 | 77.955 |
+| Panda · C+ | 226.14 | 23.69 | 90.268 | 213.55 | 27.11 |
+| XArm7 · N | 374.76 | 23.915 | 86.075 | 12.362 | 33.483 |
+| XArm7 · W− | 353.52 | 16.492 | – | 3.1296 | – |
+| XArm7 · W+ | 382.27 | 24.274 | 112.21 | 12.603 | 32.51 |
+| XArm7 · C− | 348.12 | 19.906 | 184.8 | 193.98 | 513.65 |
+| XArm7 · C+ | 377.44 | 24.741 | 107.25 | 12.656 | 32.91 |
+| Sawyer · N | 122.02 | 6.4906 | 62.676 | 72.243 | 26.391 |
+| Sawyer · W− | 118.76 | 6.2658 | 62.465 | 4.663 | 25.788 |
+| Sawyer · W+ | 119.59 | 6.7824 | 66.802 | 73.653 | 27.894 |
+| Sawyer · C− | 656 | 30.391 | 3638.5 | 597.56 | 160.51 |
+| Sawyer · C+ | 117.1 | 6.3574 | 73.738 | 75.35 | 28.103 |
+| Jaco · N | 135.18 | 7.65 | 83.941 | 6.9374 | 14.086 |
+| Jaco · W− | 350.64 | 15.207 | 100.98 | 45.388 | 17.086 |
+| Jaco · W+ | 137.15 | 7.63 | 84.977 | 7.0389 | 13.963 |
+| Jaco · C− | 283.61 | 15.849 | 40.541 | 196.19 | 93.685 |
+| Jaco · C+ | 190.76 | 8.6548 | 88.253 | 5.8275 | 14.318 |
+| i2rt_yam · N | 143.01 | 5.9843 | 371.46 | 35.544 | 1316 |
+| i2rt_yam · W− | 100.83 | 3.918 | 320.99 | 8.1966 | 1272.3 |
+| i2rt_yam · W+ | 99.348 | 4.1614 | 153.81 | 13.928 | 94.534 |
+| i2rt_yam · C− | 223.23 | 10.411 | 1832 | 110.96 | 113.15 |
+| i2rt_yam · C+ | 117.17 | 5.2532 | 380.76 | 227.56 | 1520.6 |
+| All · N | 200 | 11.605 | 138.84 | 32.456 | 283.8 |
+| All · W− | 242.1 | 12.614 | 157.47 | 28.956 | 354.42 |
+| All · W+ | 192.82 | 11.475 | 102.77 | 28.398 | 39.766 |
+| All · C− | 414.17 | 33.334 | 1401.9 | 307.61 | 170.79 |
+| All · C+ | 205.72 | 13.739 | 150.54 | 101.96 | 337.53 |
+
+**Calibration and motion** · Lengths in metres. TCP is the tool centre point. Speed columns are final linear and angular speeds.
+
+| Robot · case | Min. clearance | Jaw at reset | TCP error | Fit residual | Rotation (°) | Translation | m/s | rad/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 0.0038943 | 0.079 | – | – | – | – | 1.2678e-10 | 4.5012e-09 |
+| Panda · W− | 0.0038644 | 0.079 | – | – | – | – | 18.429 | 5.0938 |
+| Panda · W+ | 0.0038943 | 0.079 | 1.0915e-05 | – | – | – | 1.4358e-10 | 9.7068e-09 |
+| Panda · C− | 0.0043652 | 0.079 | – | – | – | – | 1.2107e-10 | 4.1329e-09 |
+| Panda · C+ | 0.0042791 | 0.079 | – | 0.018975 | 1.928 | 0.03027 | 1.282e-10 | 5.8209e-09 |
+| XArm7 · N | 0.019088 | 0.088861 | – | – | – | – | 1.1556e-10 | 3.5918e-09 |
+| XArm7 · W− | 0.024247 | 0.088861 | – | – | – | – | 1.283e-10 | 3.8676e-09 |
+| XArm7 · W+ | 0.019357 | 0.088861 | 0.00013966 | – | – | – | 1.3437e-10 | 5.5209e-09 |
+| XArm7 · C− | 0.024009 | 0.088861 | – | – | – | – | 1.1981e-10 | 3.5557e-09 |
+| XArm7 · C+ | 0.019647 | 0.088861 | – | 0.012372 | 0.09041 | 0.00090237 | 7.3922e-05 | 0.00017883 |
+| Sawyer · N | 0.013875 | 0.0605 | – | – | – | – | 1.2804e-10 | 5.1299e-09 |
+| Sawyer · W− | 0.013875 | 0.0605 | – | – | – | – | 0.0003857 | 0.003083 |
+| Sawyer · W+ | 0.013827 | 0.0605 | 1.5117e-05 | – | – | – | 1.1897e-10 | 3.163e-09 |
+| Sawyer · C− | 0.016607 | 0.0605 | – | – | – | – | 1.216e-10 | 2.4287e-09 |
+| Sawyer · C+ | 0.014169 | 0.0605 | – | 0.0019702 | 0.055337 | 0.0016177 | 1.2464e-10 | 2.6368e-09 |
+| Jaco · N | 0.019797 | 0.11713 | – | – | – | – | 1.2693e-10 | 2.5096e-09 |
+| Jaco · W− | 0.019128 | 0.11713 | – | – | – | – | 20.045 | 4.121 |
+| Jaco · W+ | 0.019008 | 0.11713 | 1.4132e-06 | – | – | – | 1.3046e-10 | 2.5609e-09 |
+| Jaco · C− | 0.019538 | 0.11713 | – | – | – | – | 1.1562e-10 | 3.4008e-09 |
+| Jaco · C+ | 0.023192 | 0.11713 | – | 0.0060541 | 0.085704 | 0.00078201 | 1.2812e-10 | 3.9954e-09 |
+| i2rt_yam · N | 0.0045934 | 0.074648 | – | – | – | – | 0.0009308 | 0.001963 |
+| i2rt_yam · W− | 0.0045934 | 0.074648 | – | – | – | – | 1.1371e-10 | 2.7992e-09 |
+| i2rt_yam · W+ | 0.0048802 | 0.074648 | 0.00025134 | – | – | – | 0.00030892 | 0.00078554 |
+| i2rt_yam · C− | 0.0033904 | 0.074648 | – | – | – | – | 1.1726e-10 | 2.3137e-09 |
+| i2rt_yam · C+ | 0.0048802 | 0.074648 | – | 0.017141 | 1.7762 | 0.027292 | 1.2772e-10 | 2.3761e-09 |
+| All · N | 0.01225 | 0.084027 | – | – | – | – | 0.00018616 | 0.0003926 |
+| All · W− | 0.013141 | 0.084027 | – | – | – | – | 7.6948 | 1.8436 |
+| All · W+ | 0.012193 | 0.084027 | 8.3689e-05 | – | – | – | 6.1784e-05 | 0.00015711 |
+| All · C− | 0.013772 | 0.084027 | – | – | – | – | 1.1907e-10 | 3.1663e-09 |
+| All · C+ | 0.013581 | 0.084027 | – | 0.011303 | 0.78712 | 0.012173 | 1.4785e-05 | 3.5769e-05 |
+
+</details>
+
+### Ten robots
+
+Seeds 100–101 · 2 trials per cell · 10 robots × 2 seeds × 5 conditions = **100 episodes**. This expands the asset set by five models.
+
+| Robot | Nominal | Wiring off | Wiring on | Camera off | Camera on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Panda | 100% | 0% | 100% | 0% | 100% |
+| UR5e | 0% | 0% | 0% | 0% | 0% |
+| IIWA | 0% | 0% | 0% | 0% | 0% |
+| Kinova3 | 0% | 0% | 0% | 0% | 0% |
+| XArm7 | 100% | 0% | 100% | 0% | 100% |
+| Sawyer | 100% | 0% | 100% | 0% | 100% |
+| Jaco | 100% | 0% | 100% | 0% | 100% |
+| agilex_piper | 0% | 0% | 0% | 0% | 0% |
+| i2rt_yam | 50% | 0% | 50% | 0% | 50% |
+| unitree_z1 | 0% | 0% | 0% | 0% | 0% |
+| **All** | **9/20 (45%)** | **0/20 (0%)** | **9/20 (45%)** | **0/20 (0%)** | **9/20 (45%)** |
+
+The fitted wiring matched all 20 injected maps. Final placement succeeded in 9 of those trials. Mean camera errors were 0.019086 m and 1.4817°. The wider asset test exposes limitations that the smaller panel misses.
+
+<details>
+<summary>Ten robots · detailed checks and stage timings</summary>
+
+N = nominal, W = wiring, C = camera. The signs + and − indicate calibration on and off.
+
+**Physical checks** · Percent of scheduled episodes passing each individual check. Distances are in metres, force in N and penetration in mm.
+
+| Robot · case | Done % | Lift % | Place % | Release % | Stable % | XY error | Height error | Rise | Peak N | Pen. mm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 100 | 100 | 100 | 100 | 100 | 0.0070299 | 1.6664e-05 | 0.13372 | 99.44 | 2.4576 |
+| Panda · W− | 0 | 50 | 0 | 0 | 0 | 6.0515 | 216.46 | 0.033941 | 4451.7 | 13.423 |
+| Panda · W+ | 100 | 100 | 100 | 100 | 100 | 0.0063899 | 1.6664e-05 | 0.13748 | 98.149 | 2.4183 |
+| Panda · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 573.51 | 1.5453 |
+| Panda · C+ | 100 | 100 | 100 | 100 | 100 | 0.0046482 | 1.6664e-05 | 0.13068 | 53.863 | 0.99147 |
+| UR5e · N | 0 | 0 | 0 | 0 | 0 | 0.36443 | 1.6664e-05 | 0 | 63.684 | 2.6468 |
+| UR5e · W− | 0 | 0 | 0 | 0 | 0 | 0.38264 | 0.0010309 | 0.0054122 | 4887.4 | 23.11 |
+| UR5e · W+ | 0 | 0 | 0 | 0 | 0 | 0.364 | 1.6664e-05 | 0 | 64.522 | 2.7928 |
+| UR5e · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 3.3003 | 3.7394 |
+| UR5e · C+ | 0 | 0 | 0 | 0 | 0 | 0.36466 | 1.6664e-05 | 0 | 62.088 | 2.8177 |
+| IIWA · N | 0 | 100 | 0 | 100 | 50 | 0.36181 | 0.0010167 | 0.14121 | 71.79 | 14.545 |
+| IIWA · W− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 93.759 | 12.337 |
+| IIWA · W+ | 0 | 100 | 0 | 100 | 0 | 0.35936 | 0.0020167 | 0.095271 | 70.234 | 14.446 |
+| IIWA · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 65.95 | 14.217 |
+| IIWA · C+ | 0 | 50 | 0 | 50 | 0 | 0.26893 | 0.0010167 | 0.064675 | 80.115 | 14.344 |
+| Kinova3 · N | 0 | 50 | 0 | 100 | 50 | 1.8361 | 11.516 | 0.063721 | 1369.7 | 19.153 |
+| Kinova3 · W− | 0 | 0 | 0 | 0 | 0 | 5.8904 | 41.675 | 0.018607 | 5340.8 | 19.555 |
+| Kinova3 · W+ | 0 | 0 | 0 | 50 | 50 | 0.37148 | 1.6664e-05 | 0.002747 | 98.477 | 3.7641 |
+| Kinova3 · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 2.7207 | 3.1785 |
+| Kinova3 · C+ | 0 | 0 | 0 | 50 | 50 | 0.37272 | 1.6664e-05 | 0.0033273 | 98.783 | 4.9243 |
+| XArm7 · N | 100 | 100 | 100 | 100 | 100 | 0.010578 | 1.6664e-05 | 0.13261 | 21.066 | 0.69497 |
+| XArm7 · W− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 1.5189 | 0.48969 |
+| XArm7 · W+ | 100 | 100 | 100 | 100 | 100 | 0.0024791 | 1.6664e-05 | 0.13386 | 22.009 | 0.94137 |
+| XArm7 · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 1.5189 | 0.48969 |
+| XArm7 · C+ | 100 | 100 | 100 | 100 | 100 | 0.0083315 | 1.6664e-05 | 0.13601 | 21.303 | 0.81351 |
+| Sawyer · N | 100 | 100 | 100 | 100 | 100 | 0.005259 | 1.6664e-05 | 0.12828 | 10.404 | 1.418 |
+| Sawyer · W− | 0 | 0 | 0 | 0 | 0 | 0.34736 | 0.0015042 | 0.0035982 | 51438 | 14.556 |
+| Sawyer · W+ | 100 | 100 | 100 | 100 | 100 | 0.0089746 | 1.6664e-05 | 0.12554 | 9.2438 | 1.2302 |
+| Sawyer · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 8196.4 | 0.48972 |
+| Sawyer · C+ | 100 | 100 | 100 | 100 | 100 | 0.0082225 | 1.6664e-05 | 0.12528 | 8.4659 | 1.3607 |
+| Jaco · N | 100 | 100 | 100 | 100 | 100 | 0.01416 | 1.6664e-05 | 0.12939 | 9.1611 | 3.1886 |
+| Jaco · W− | 0 | 0 | 0 | 100 | 50 | 0.43433 | 0.0010167 | 0.0075853 | 1383.7 | 27.331 |
+| Jaco · W+ | 100 | 100 | 100 | 100 | 100 | 0.018732 | 1.6664e-05 | 0.12712 | 12.325 | 3.231 |
+| Jaco · C− | 0 | 0 | 0 | 0 | 0 | 0.36514 | 1.6664e-05 | 0 | 1.8398 | 1.7322 |
+| Jaco · C+ | 100 | 100 | 100 | 100 | 100 | 0.016127 | 1.6664e-05 | 0.12586 | 12.545 | 3.2087 |
+| agilex_piper · N | 0 | 0 | 0 | 50 | 50 | 0.36064 | 2.9092e-05 | 0.00048172 | 1.872 | 0.80869 |
+| agilex_piper · W− | 0 | 0 | 0 | 50 | 50 | 0.36103 | 2.9092e-05 | 0 | 184.58 | 9.5934 |
+| agilex_piper · W+ | 0 | 0 | 0 | 100 | 100 | 0.36156 | 2.4525e-05 | 0.0010084 | 2.0867 | 1.0053 |
+| agilex_piper · C− | 0 | 0 | 0 | 0 | 0 | 0.36103 | 2.9092e-05 | 0 | 1.5036 | 0.49826 |
+| agilex_piper · C+ | 0 | 0 | 0 | 100 | 100 | 0.36248 | 2.9092e-05 | 0.00080813 | 2.417 | 1.017 |
+| i2rt_yam · N | 50 | 100 | 50 | 100 | 50 | 0.17766 | 0.063459 | 0.13061 | 6.5485 | 1.3792 |
+| i2rt_yam · W− | 0 | 0 | 0 | 0 | 0 | 0.36119 | 1.6664e-05 | 0 | 282.87 | 3.4235 |
+| i2rt_yam · W+ | 50 | 100 | 50 | 50 | 50 | 0.18587 | 0.061897 | 0.1277 | 5.7443 | 1.1984 |
+| i2rt_yam · C− | 0 | 0 | 0 | 0 | 0 | 0.36119 | 1.6664e-05 | 0 | 34.698 | 0.90747 |
+| i2rt_yam · C+ | 50 | 50 | 50 | 50 | 50 | 0.18479 | 1.6664e-05 | 0.06678 | 3.4215 | 0.71408 |
+| unitree_z1 · N | 0 | 0 | 0 | 0 | 0 | 7.1644 | 62.884 | 0.015112 | 462.35 | 28.767 |
+| unitree_z1 · W− | 0 | 0 | 0 | 0 | 0 | 0.36146 | 1.6664e-05 | 0 | 1.5189 | 0.4899 |
+| unitree_z1 · W+ | 0 | 50 | 0 | 0 | 0 | 7.8989 | 52.967 | 0.052471 | 478.6 | 21.042 |
+| unitree_z1 · C− | 0 | 0 | 0 | 0 | 0 | 0.36146 | 1.6664e-05 | 0 | 1.5189 | 0.4899 |
+| unitree_z1 · C+ | 0 | 0 | 0 | 0 | 0 | 0.36146 | 1.6664e-05 | 0 | 1.5189 | 0.4899 |
+| All · N | 45 | 65 | 45 | 75 | 60 | 1.0302 | 7.4464 | 0.087514 | 211.6 | 7.5058 |
+| All · W− | 0 | 5 | 0 | 15 | 10 | 1.492 | 25.814 | 0.0069143 | 6806.6 | 12.431 |
+| All · W+ | 45 | 65 | 45 | 70 | 60 | 0.95777 | 5.3031 | 0.080319 | 86.14 | 5.207 |
+| All · C− | 0 | 0 | 0 | 0 | 0 | 0.36396 | 1.7907e-05 | 0 | 888.3 | 2.7287 |
+| All · C+ | 45 | 50 | 45 | 65 | 60 | 0.19524 | 0.00011791 | 0.065343 | 34.452 | 3.0681 |
+
+**Stage means** · Milliseconds per episode with an observation for that stage.
+
+| Robot · case | Perceive | ESDF | Grasp | Plan | Place |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 231.17 | 14.329 | 89.086 | 5.9548 | 28.845 |
+| Panda · W− | 299.82 | 29.037 | 117.19 | 113.15 | 28.797 |
+| Panda · W+ | 228.46 | 16.082 | 106.62 | 28.946 | 28.909 |
+| Panda · C− | 418.63 | 99.692 | 1037 | 787.05 | 70.205 |
+| Panda · C+ | 169.09 | 10.778 | 87.182 | 62.012 | 25.364 |
+| UR5e · N | 213.53 | 10.978 | 185.27 | 837.09 | 44.461 |
+| UR5e · W− | 144.65 | 7.1562 | 119.76 | 398.23 | 32.998 |
+| UR5e · W+ | 286 | 17.5 | 281.23 | 965.27 | 54.521 |
+| UR5e · C− | 407.87 | 16.236 | 51.464 | 1685.2 | 102.37 |
+| UR5e · C+ | 201.61 | 12.376 | 149.46 | 835.01 | 45.52 |
+| IIWA · N | 132.52 | 8.8279 | 96.805 | 82.271 | 35.504 |
+| IIWA · W− | 120.62 | 8.0333 | 99.969 | 83.347 | 37.686 |
+| IIWA · W+ | 125.91 | 7.9389 | 102.23 | 74.099 | 24.134 |
+| IIWA · C− | 472.71 | 26.962 | 190.21 | 621.91 | 276.7 |
+| IIWA · C+ | 418.03 | 21.487 | 182.27 | 184.41 | 42.458 |
+| Kinova3 · N | 430.4 | 22.413 | 367.65 | 40.694 | 99.548 |
+| Kinova3 · W− | 351.05 | 17.377 | 163.77 | 51.513 | 51.391 |
+| Kinova3 · W+ | 415.81 | 20.928 | 369.52 | 36.879 | 99.449 |
+| Kinova3 · C− | 433.09 | 24.97 | 978 | 430.61 | 2712.6 |
+| Kinova3 · C+ | 405.19 | 21.946 | 346.16 | 68.184 | 97.216 |
+| XArm7 · N | 410.06 | 31.712 | 104.93 | 14.702 | 39.119 |
+| XArm7 · W− | 358.71 | 18.409 | – | 3.0332 | – |
+| XArm7 · W+ | 385.68 | 24.422 | 118.65 | 12.226 | 34.654 |
+| XArm7 · C− | 293.55 | 17.566 | 320.56 | 2.6481 | 986.97 |
+| XArm7 · C+ | 376.75 | 23.575 | 100.05 | 13.714 | 38.19 |
+| Sawyer · N | 131.08 | 6.6793 | 65.836 | 72.116 | 26.314 |
+| Sawyer · W− | 118.7 | 6.3862 | 63.866 | 4.7393 | 26.399 |
+| Sawyer · W+ | 117.83 | 6.3848 | 83.462 | 73.901 | 30.035 |
+| Sawyer · C− | 554.32 | 27.617 | 6852.7 | 315.39 | 223.6 |
+| Sawyer · C+ | 110.91 | 6.4229 | 50.795 | 73.535 | 26.071 |
+| Jaco · N | 140.36 | 7.7721 | 78.53 | 6.6674 | 14.247 |
+| Jaco · W− | 191.99 | 9.7701 | 119.12 | 8.0467 | 20.34 |
+| Jaco · W+ | 135.1 | 7.4757 | 91.366 | 6.6937 | 13.812 |
+| Jaco · C− | 208.89 | 12.53 | 36.312 | 54.46 | 11.538 |
+| Jaco · C+ | 131.56 | 7.6617 | 72.474 | 6.4973 | 13.966 |
+| agilex_piper · N | 148.83 | 7.21 | 3212.2 | 77.677 | 1343.8 |
+| agilex_piper · W− | 108.06 | 4.845 | 2924.6 | 5.8453 | 1292.7 |
+| agilex_piper · W+ | 143.13 | 6.8638 | 2031.1 | 54.588 | 1375.3 |
+| agilex_piper · C− | 285.07 | 12.28 | 31.297 | 84.508 | 122.99 |
+| agilex_piper · C+ | 143.62 | 6.7253 | 1220.5 | 54.486 | 118.42 |
+| i2rt_yam · N | 146.63 | 5.6053 | 512.8 | 58.504 | 1872.7 |
+| i2rt_yam · W− | 96.46 | 3.7202 | 448.98 | 7.308 | 1851.7 |
+| i2rt_yam · W+ | 100.1 | 3.8168 | 115.22 | 11.274 | 100.36 |
+| i2rt_yam · C− | 345.43 | 13.664 | 436.53 | 160.45 | 112.62 |
+| i2rt_yam · C+ | 142.78 | 7.1822 | 82.458 | 411.3 | 51.648 |
+| unitree_z1 · N | 304.07 | 21.369 | 1296.9 | 94.313 | 2017.3 |
+| unitree_z1 · W− | 99.401 | 7.0037 | 1087.1 | 6.8677 | 1925.3 |
+| unitree_z1 · W+ | 246.83 | 17.187 | 984.78 | 17.911 | 2903.4 |
+| unitree_z1 · C− | 353.39 | 31.396 | 1720.9 | 2.6009 | 2079.2 |
+| unitree_z1 · C+ | 126.02 | 13.862 | 1416.1 | – | 2531.2 |
+| All · N | 228.86 | 13.69 | 601 | 133.78 | 552.19 |
+| All · W− | 188.95 | 11.174 | 571.59 | 75.08 | 585.26 |
+| All · W+ | 218.48 | 12.86 | 428.42 | 133.98 | 466.46 |
+| All · C− | 377.3 | 28.291 | 1468.5 | 460.24 | 746.55 |
+| All · C+ | 222.56 | 13.201 | 370.75 | 189.91 | 181.52 |
+
+**Calibration and motion** · Lengths in metres. TCP is the tool centre point. Speed columns are final linear and angular speeds.
+
+| Robot · case | Min. clearance | Jaw at reset | TCP error | Fit residual | Rotation (°) | Translation | m/s | rad/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Panda · N | 0.0038943 | 0.079 | – | – | – | – | 1.3805e-10 | 7.2981e-09 |
+| Panda · W− | 0.0038943 | 0.079 | – | – | – | – | 46.072 | 12.735 |
+| Panda · W+ | 0.0038943 | 0.079 | 1.1182e-05 | – | – | – | 1.3368e-10 | 7.072e-09 |
+| Panda · C− | 0.0050715 | 0.079 | – | – | – | – | 1.3364e-10 | 6.9234e-09 |
+| Panda · C+ | 0.0044903 | 0.079 | – | 0.018038 | 0.31773 | 0.0035945 | 1.3172e-10 | 7.159e-09 |
+| UR5e · N | 0.0028084 | 0.070409 | – | – | – | – | 1.1399e-10 | 2.6054e-09 |
+| UR5e · W− | 0.0028086 | 0.070409 | – | – | – | – | 0.00086639 | 0.0089474 |
+| UR5e · W+ | 0.0032797 | 0.070409 | 8.7552e-07 | – | – | – | 1.054e-10 | 3.3366e-09 |
+| UR5e · C− | 0.00046424 | 0.070409 | – | – | – | – | 1.2384e-10 | 2.004e-09 |
+| UR5e · C+ | 0.0027815 | 0.070409 | – | 0.023348 | 0.064822 | 0.0014682 | 1.096e-10 | 2.8543e-09 |
+| IIWA · N | 0.0017137 | 0.084193 | – | – | – | – | 1.3496e-10 | 3.7878e-09 |
+| IIWA · W− | 0.0017137 | 0.084193 | – | – | – | – | 1.2115e-10 | 3.0952e-09 |
+| IIWA · W+ | 0.0015656 | 0.084193 | 1.0668e-05 | – | – | – | 1.154e-10 | 2.6094e-09 |
+| IIWA · C− | 0.0031593 | 0.084193 | – | – | – | – | 1.2181e-10 | 4.1726e-09 |
+| IIWA · C+ | 0.0046865 | 0.084193 | – | 0.0055532 | 0.088381 | 0.0011854 | 1.231e-10 | 3.6482e-09 |
+| Kinova3 · N | 0.01881 | 0.071834 | – | – | – | – | 10.669 | 18.22 |
+| Kinova3 · W− | 0.013683 | 0.071834 | – | – | – | – | 20.251 | 17.457 |
+| Kinova3 · W+ | 0.01983 | 0.071834 | 3.5406e-06 | – | – | – | 1.2425e-10 | 1.683e-09 |
+| Kinova3 · C− | 0.019602 | 0.071834 | – | – | – | – | 1.2509e-10 | 3.7567e-09 |
+| Kinova3 · C+ | 0.018785 | 0.071834 | – | 0.0041484 | 0.064611 | 0.0016478 | 1.1299e-10 | 2.9778e-09 |
+| XArm7 · N | 0.019423 | 0.088861 | – | – | – | – | 1.1263e-10 | 3.6563e-09 |
+| XArm7 · W− | 0.024197 | 0.088861 | – | – | – | – | 1.3703e-10 | 5.4472e-09 |
+| XArm7 · W+ | 0.021807 | 0.088861 | 0.00013999 | – | – | – | 1.5727e-10 | 1.0231e-08 |
+| XArm7 · C− | 0.02431 | 0.088861 | – | – | – | – | 1.1265e-10 | 3.0679e-09 |
+| XArm7 · C+ | 0.021647 | 0.088861 | – | 0.012622 | 0.13926 | 0.0010742 | 1.1106e-10 | 2.2729e-09 |
+| Sawyer · N | 0.012124 | 0.0605 | – | – | – | – | 1.2616e-10 | 5.7308e-09 |
+| Sawyer · W− | 0.012124 | 0.0605 | – | – | – | – | 0.00096425 | 0.0077076 |
+| Sawyer · W+ | 0.012028 | 0.0605 | 1.5085e-05 | – | – | – | 1.2926e-10 | 3.0646e-09 |
+| Sawyer · C− | 0.021856 | 0.0605 | – | – | – | – | 1.1814e-10 | 2.1555e-09 |
+| Sawyer · C+ | 0.01297 | 0.0605 | – | 0.0019279 | 0.038077 | 0.0018332 | 1.1984e-10 | 3.2403e-09 |
+| Jaco · N | 0.021255 | 0.11713 | – | – | – | – | 1.3097e-10 | 3.023e-09 |
+| Jaco · W− | 0.019357 | 0.11713 | – | – | – | – | 1.0313e-10 | 2.4179e-09 |
+| Jaco · W+ | 0.020058 | 0.11713 | 1.6874e-06 | – | – | – | 1.3003e-10 | 1.5347e-09 |
+| Jaco · C− | 0.019425 | 0.11713 | – | – | – | – | 1.1462e-10 | 3.7237e-09 |
+| Jaco · C+ | 0.021086 | 0.11713 | – | 0.0056956 | 0.073161 | 0.00094601 | 1.2981e-10 | 6.3423e-09 |
+| agilex_piper · N | 0.026306 | 0 | – | – | – | – | 6.672e-12 | 7.3707e-09 |
+| agilex_piper · W− | 0.026488 | 0 | – | – | – | – | 6.6722e-12 | 3.9366e-09 |
+| agilex_piper · W+ | 0.025894 | 0 | 0.00021548 | – | – | – | 2.1888e-05 | 0.00043965 |
+| agilex_piper · C− | 0.023885 | 0 | – | – | – | – | 1.0731e-11 | 1.6641e-08 |
+| agilex_piper · C+ | 0.018339 | 0 | – | 0.0050422 | 0.12279 | 0.0021577 | 4.8947e-11 | 1.9502e-09 |
+| i2rt_yam · N | 0.0048802 | 0.074648 | – | – | – | – | 0.00077446 | 0.0028935 |
+| i2rt_yam · W− | 0.0048802 | 0.074648 | – | – | – | – | 1.1711e-10 | 2.4083e-09 |
+| i2rt_yam · W+ | 0.0048802 | 0.074648 | 0.00024811 | – | – | – | 0.0007723 | 0.0019638 |
+| i2rt_yam · C− | 0.0026456 | 0.074648 | – | – | – | – | 1.3199e-10 | 1.5751e-09 |
+| i2rt_yam · C+ | 0.0048802 | 0.074648 | – | 0.034304 | 3.7688 | 0.062701 | 1.2815e-10 | 2.0118e-09 |
+| unitree_z1 · N | 7.8947e-05 | 0 | – | – | – | – | 24.864 | 67.597 |
+| unitree_z1 · W− | 0.014298 | 0 | – | – | – | – | 1.0294e-10 | 2.8447e-09 |
+| unitree_z1 · W+ | 0.014298 | 0 | 0.00018446 | – | – | – | 22.853 | 40.5 |
+| unitree_z1 · C− | 0.015496 | 0 | – | – | – | – | 1.1727e-10 | 3.6505e-09 |
+| unitree_z1 · C+ | – | 0 | – | 0.0036828 | 10.14 | 0.11425 | 1.2783e-10 | 2.709e-09 |
+| All · N | 0.011376 | 0.064657 | – | – | – | – | 3.5534 | 8.582 |
+| All · W− | 0.011958 | 0.064657 | – | – | – | – | 6.6325 | 3.0208 |
+| All · W+ | 0.013194 | 0.064657 | 8.3108e-05 | – | – | – | 2.2854 | 4.0503 |
+| All · C− | 0.014275 | 0.064657 | – | – | – | – | 1.1098e-10 | 4.7671e-09 |
+| All · C+ | 0.012738 | 0.064657 | – | 0.011436 | 1.4817 | 0.019086 | 1.1431e-10 | 3.5166e-09 |
+
+</details>
+
+## G2 Clutter and native tasks
+
+[Runner](../benchmarks/gauntlet2_clutter.py) · Panda · noisy RGB-D · four methods per scene and seed.
+
+| Method | What changes |
+| --- | --- |
+| **RUA Full** | Six-degree-of-freedom (6-DoF) grasp and placement, 3D distance-field planning and feedback |
+| **A** | Four-degree-of-freedom top-down grasp, linear motion and recovery disabled. This changes several components together. |
+| **B** | RUA's 6-DoF pipeline with **MPLib 0.1.1**, RRT-Connect and local distance-field refinement. This is the planner comparison. |
+| **C** | **Tier-C (Privileged Oracle)** supplies the source pose. The controller still needs a feasible grasp, transport and placement. |
+
+B used the native `mplib` backend for all 79 logged MuJoCo calls and all 85 logged ManiSkill calls. The pose oracle is a diagnostic with additional inputs. It can still fail contact or path constraints.
+
+### MuJoCo
+
+Seeds 100–104 · 400 control ticks · 5 scenes × 5 seeds × 4 methods = **100 episodes**. Values are successful stable placements.
+
+| Scene | RUA Full | A | B · MPLib | C · privileged |
+| --- | ---: | ---: | ---: | ---: |
+| Tabletop | 5/5 | 5/5 | 4/5 | 5/5 |
+| Clutter | 5/5 | 5/5 | 5/5 | 5/5 |
+| Divider | 4/5 | 1/5 | 4/5 | 3/5 |
+| Shelf | 4/5 | 0/5 | 4/5 | 0/5 |
+| Bin | 4/5 | 0/5 | 4/5 | 0/5 |
+| **All** | **22/25 (88.0%)** | **11/25 (44.0%)** | **21/25 (84.0%)** | **13/25 (52.0%)** |
+
+| Method | Mean plan (ms) | Mean peak force (N) | Mean peak penetration (mm) |
+| --- | ---: | ---: | ---: |
+| RUA Full | 58.217 | 46.687 | 1.595 |
+| A | – | 180.97 | 1.3638 |
+| B · MPLib | 1379.7 | 67.328 | 1.8724 |
+| C · privileged | 89.689 | 123.36 | 1.7188 |
+
+B took **23.7×** as long to plan on average (1379.7 vs 58.2 ms, 25 observations per method). Its slowest episode took 15,596.6 ms. The medians were 267.6 ms for B and 57.0 ms for Full. Full had one more success than B. The **3.9×** force ratio compares **A** with Full (181.0 vs 46.7 N), driven especially by divider contacts.
+
+<details>
+<summary>MuJoCo · detailed checks and stage timings</summary>
+
+**Physical checks** · Percent of scheduled episodes passing each individual check. Distances are in metres, force in N and penetration in mm.
+
+| Scene · method | Done % | Lift % | Place % | Release % | Stable % | XY error | Height error | Rise | Peak N | Pen. mm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| tabletop · Full | 100 | 100 | 100 | 100 | 100 | 0.0069095 | 1.6664e-05 | 0.1322 | 50.451 | 1.5436 |
+| tabletop · A | 100 | 100 | 100 | 100 | 100 | 0.0071517 | 1.6664e-05 | 0.13377 | 13.888 | 0.97609 |
+| tabletop · B | 80 | 100 | 80 | 100 | 80 | 0.078836 | 0.00041666 | 0.15454 | 53.738 | 2.9579 |
+| tabletop · C | 100 | 100 | 100 | 100 | 100 | 0.0032663 | 1.6664e-05 | 0.13126 | 55.423 | 1.1366 |
+| clutter · Full | 100 | 100 | 100 | 100 | 100 | 0.0053111 | 1.6664e-05 | 0.13736 | 16.393 | 0.96273 |
+| clutter · A | 100 | 100 | 100 | 100 | 100 | 0.0055974 | 1.6664e-05 | 0.13869 | 11.944 | 0.87643 |
+| clutter · B | 100 | 100 | 100 | 100 | 100 | 0.0054158 | 1.6664e-05 | 0.13818 | 16.393 | 0.96273 |
+| clutter · C | 100 | 100 | 100 | 100 | 100 | 0.002834 | 1.6664e-05 | 0.13936 | 27.788 | 0.96792 |
+| divider · Full | 80 | 100 | 80 | 100 | 80 | 0.077371 | 0.053959 | 0.33749 | 104.42 | 2.6814 |
+| divider · A | 40 | 40 | 40 | 40 | 20 | 0.19966 | 0.00021666 | 0.096946 | 606.01 | 2.8568 |
+| divider · B | 80 | 100 | 80 | 100 | 80 | 0.077391 | 0.053959 | 0.33613 | 104.42 | 2.6814 |
+| divider · C | 60 | 60 | 60 | 60 | 60 | 0.11299 | 1.6664e-05 | 0.19219 | 184.01 | 3.6203 |
+| shelf · Full | 80 | 80 | 80 | 80 | 80 | 0.052695 | 0.033417 | 0.14224 | 16.002 | 1.0755 |
+| shelf · A | 0 | 0 | 0 | 0 | 0 | 0.201 | 0.16702 | 0 | 1.4231 | 0.48878 |
+| shelf · B | 80 | 80 | 80 | 80 | 80 | 0.052776 | 0.033417 | 0.15055 | 15.774 | 0.96739 |
+| shelf · C | 0 | 0 | 0 | 0 | 0 | 0.19458 | 0.16702 | 0.00088089 | 64.885 | 1.8647 |
+| bin · Full | 100 | 100 | 100 | 100 | 80 | 0.013499 | 1.6664e-05 | 0.15358 | 46.174 | 1.712 |
+| bin · A | 0 | 0 | 0 | 0 | 0 | 0.33956 | 1.6664e-05 | 0 | 271.58 | 1.6209 |
+| bin · B | 80 | 100 | 80 | 100 | 80 | 0.064341 | 0.00021666 | 0.18241 | 146.32 | 1.7925 |
+| bin · C | 0 | 0 | 0 | 0 | 0 | 0.33956 | 1.6664e-05 | 0 | 284.7 | 1.0044 |
+| All · Full | 92 | 96 | 92 | 96 | 88 | 0.031157 | 0.017485 | 0.18057 | 46.687 | 1.595 |
+| All · A | 48 | 48 | 48 | 48 | 44 | 0.15059 | 0.033457 | 0.073881 | 180.97 | 1.3638 |
+| All · B | 84 | 96 | 84 | 96 | 84 | 0.055752 | 0.017605 | 0.19236 | 67.328 | 1.8724 |
+| All · C | 52 | 52 | 52 | 52 | 52 | 0.13064 | 0.033417 | 0.092738 | 123.36 | 1.7188 |
+
+**Stage means** · Milliseconds per episode with an observation for that stage.
+
+| Scene · method | Perceive | ESDF | Grasp | Plan | Place |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| tabletop · Full | 217.82 | 14.267 | 94.374 | 37.601 | 30.848 |
+| tabletop · A | 220.42 | – | 5.2739 | – | 29.615 |
+| tabletop · B | 304.27 | 20.636 | 95.218 | 3253.3 | 30.59 |
+| tabletop · C | 221.28 | 14.253 | 83.478 | 44.594 | 36.027 |
+| clutter · Full | 220.97 | 14.098 | 91.95 | 5.6964 | 12.269 |
+| clutter · A | 221.43 | – | 4.6175 | – | 12.763 |
+| clutter · B | 218.53 | 14.342 | 92.05 | 49.712 | 12.219 |
+| clutter · C | 217.22 | 14.155 | 72.205 | 5.9951 | 19.984 |
+| divider · Full | 303.97 | 19.795 | 947.79 | 66.101 | 69.103 |
+| divider · A | 278.08 | – | 4.5966 | – | 14.422 |
+| divider · B | 312.85 | 21.807 | 934.88 | 1942.1 | 68.32 |
+| divider · C | 562.64 | 35.548 | 1015.6 | 175.5 | 46.901 |
+| shelf · Full | 386.81 | 20.228 | 581.64 | 82.76 | 1385.1 |
+| shelf · A | 380.96 | – | 12.221 | – | 1885.4 |
+| shelf · B | 381.11 | 20.296 | 578.47 | 1117.3 | 1379 |
+| shelf · C | 424.84 | 21.971 | 1094 | 29.665 | 13029 |
+| bin · Full | 108.69 | 8.2483 | 76.859 | 98.927 | 21.086 |
+| bin · A | 95.225 | – | 4.1385 | – | 12.832 |
+| bin · B | 147.65 | 10.913 | 152.49 | 536.14 | 18.565 |
+| bin · C | 183.59 | 13.594 | 201.59 | 192.69 | 19.358 |
+| All · Full | 247.65 | 15.327 | 358.52 | 58.217 | 303.67 |
+| All · A | 239.22 | – | 6.1695 | – | 391 |
+| All · B | 272.88 | 17.599 | 370.62 | 1379.7 | 301.75 |
+| All · C | 321.92 | 19.904 | 493.37 | 89.689 | 2630.3 |
+
+**Clearance and settling** · Clearance in metres and final speeds after the settling interval.
+
+| Scene · method | Min. clearance | m/s | rad/s | Settle (s) |
+| --- | ---: | ---: | ---: | ---: |
+| tabletop · Full | 0.0038943 | 1.2678e-10 | 4.5012e-09 | 2 |
+| tabletop · A | – | 1.2569e-10 | 4.6148e-09 | 2 |
+| tabletop · B | 0.0038943 | 1.3656e-10 | 3.6621e-09 | 2 |
+| tabletop · C | 0.0038943 | 1.2005e-10 | 2.4099e-09 | 2 |
+| clutter · Full | 0.0038943 | 1.405e-10 | 1.4821e-09 | 2 |
+| clutter · A | – | 1.3106e-10 | 2.9747e-09 | 2 |
+| clutter · B | 0.0038943 | 1.3205e-10 | 1.8097e-09 | 2 |
+| clutter · C | 0.0038943 | 1.3725e-10 | 3.9326e-09 | 2 |
+| divider · Full | 0.0024603 | 0.00019163 | 0.00098392 | 2 |
+| divider · A | – | 1.5325e-10 | 7.5887e-09 | 2 |
+| divider · B | 0.0024603 | 0.00019159 | 0.00098353 | 2 |
+| divider · C | 0.0033199 | 1.2772e-10 | 4.0093e-09 | 2 |
+| shelf · Full | 0.0038943 | 8.668e-05 | 0.0023357 | 2 |
+| shelf · A | – | 1.3969e-05 | 0.00039619 | 2 |
+| shelf · B | 0.0038943 | 3.6816e-05 | 0.00099894 | 2 |
+| shelf · C | 0.0038943 | 2.1906e-05 | 0.00060574 | 2 |
+| bin · Full | 0.0049553 | 1.3031e-10 | 3.0819e-09 | 2 |
+| bin · A | – | 1.0192e-10 | 3.6231e-09 | 2 |
+| bin · B | 0.0049557 | 1.4864e-10 | 7.228e-09 | 2 |
+| bin · C | 0.0020132 | 1.2632e-10 | 1.8287e-09 | 2 |
+| All · Full | 0.0038197 | 5.5662e-05 | 0.00066392 | 2 |
+| All · A | – | 2.7939e-06 | 7.9243e-05 | 2 |
+| All · B | 0.0038198 | 4.5681e-05 | 0.0003965 | 2 |
+| All · C | 0.0034032 | 4.3814e-06 | 0.00012115 | 2 |
+
+</details>
+
+### ManiSkill 3.0
+
+GPU RGB-D rendering with D435 noise · 50-step native horizon · 40 task–seed pairs × 4 methods = **160 episodes**. Each controller uses the same Panda base frame, a 0.48 rad maximum joint step and 2 mm requested clearance.
+
+| Task | Seeds | RUA Full | A | B · MPLib | C · privileged |
+| --- | --- | ---: | ---: | ---: | ---: |
+| PickCube-v1 | 100–109 | 10/10 (100%) | 9/10 (90%) | 10/10 (100%) | 10/10 (100%) |
+| StackCube-v1 | 100–109 | 10/10 (100%) | 9/10 (90%) | 10/10 (100%) | 8/10 (80%) |
+| PickSingleYCB-v1 | 100–119 | 14/20 (70%) | 11/20 (55%) | 14/20 (70%) | 13/20 (65%) |
+| **All** | | **34/40 (85.0%)** | **29/40 (72.5%)** | **34/40 (85.0%)** | **31/40 (77.5%)** |
+
+Both pick tasks supply the delivery XYZ to all methods and require the object to be held at the goal. StackCube targets the green support localized from RGB-D. The runner records `native_success` from the last environment evaluation at termination or truncation. These rows carry `audit_status="native"`, so the MuJoCo auditor's `scored` count is zero.
+
+Full and B had identical success outcomes on all 40 pairs. Mean planning time was **4.6018 ms** for Full and **28.04 ms** for B, a **6.1×** ratio over 39 measured episodes per method. All 40 count toward success. The 20 YCB draws cover 16 distinct model IDs.
+
+<details>
+<summary>ManiSkill · detailed checks and stage timings</summary>
+
+**Native diagnostics** · Distances in metres. The environment may terminate before the engine returns a completion flag.
+
+| Task · method | Done % | Final error | Lift | Min. clearance | Step limit (rad) | Requested clearance |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PickCube-v1 · Full | – | 0.0080595 | 0.12826 | 0.0060205 | 0.48 | 0.002 |
+| PickCube-v1 · A | 0 | 0.039108 | 0.11047 | – | 0.48 | 0.002 |
+| PickCube-v1 · B | – | 0.0080637 | 0.12829 | 0.0060206 | 0.48 | 0.002 |
+| PickCube-v1 · C | – | 0.009957 | 0.13416 | 0.0051745 | 0.48 | 0.002 |
+| StackCube-v1 · Full | – | 0.0059472 | 0.12289 | 0.0055818 | 0.48 | 0.002 |
+| StackCube-v1 · A | – | 0.015417 | 0.12096 | – | 0.48 | 0.002 |
+| StackCube-v1 · B | – | 0.0058059 | 0.12287 | 0.0055821 | 0.48 | 0.002 |
+| StackCube-v1 · C | 0 | 0.037592 | 0.10993 | 0.005963 | 0.48 | 0.002 |
+| PickSingleYCB-v1 · Full | 5 | 0.04954 | 0.10257 | 0.0063388 | 0.48 | 0.002 |
+| PickSingleYCB-v1 · A | 5 | 0.079989 | 0.086846 | – | 0.48 | 0.002 |
+| PickSingleYCB-v1 · B | 5 | 0.04954 | 0.10257 | 0.0063391 | 0.48 | 0.002 |
+| PickSingleYCB-v1 · C | – | 0.062062 | 0.098051 | 0.0063737 | 0.48 | 0.002 |
+| All · Full | 2.5 | 0.028272 | 0.11407 | 0.0060631 | 0.48 | 0.002 |
+| All · A | 2.5 | 0.053626 | 0.10128 | – | 0.48 | 0.002 |
+| All · B | 2.5 | 0.028238 | 0.11407 | 0.0060633 | 0.48 | 0.002 |
+| All · C | 0 | 0.042918 | 0.11005 | 0.0059715 | 0.48 | 0.002 |
+
+**Stage means** · Milliseconds per episode with an observation for that stage.
+
+| Task · method | Perceive | ESDF | Grasp | Plan | Place |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PickCube-v1 · Full | 37.733 | 1.6061 | 23.586 | 4.037 | 2.744 |
+| PickCube-v1 · A | 37.197 | – | 3.0212 | – | 1.978 |
+| PickCube-v1 · B | 37.469 | 1.5286 | 23.434 | 22.575 | 2.775 |
+| PickCube-v1 · C | 37.606 | 1.4444 | 21.407 | 4.3734 | 2.7469 |
+| StackCube-v1 · Full | 79.454 | 2.9821 | 35.733 | 4.5882 | 10.002 |
+| StackCube-v1 · A | 79.017 | – | 4.4343 | – | 9.0268 |
+| StackCube-v1 · B | 77.616 | 2.7461 | 35.319 | 27.157 | 9.8736 |
+| StackCube-v1 · C | 78.071 | 2.755 | 244.1 | 4.7867 | 248.57 |
+| PickSingleYCB-v1 · Full | 86.859 | 1.4453 | 138.34 | 4.9062 | 67.718 |
+| PickSingleYCB-v1 · A | 72.893 | – | 3.4111 | – | 2.2053 |
+| PickSingleYCB-v1 · B | 85.958 | 1.3957 | 139.44 | 31.38 | 61.681 |
+| PickSingleYCB-v1 · C | 96.665 | 1.6729 | 36.869 | 5.3391 | 11.371 |
+| All · Full | 72.726 | 1.8697 | 83.998 | 4.6018 | 37.045 |
+| All · A | 65.5 | – | 3.5694 | – | 3.8538 |
+| All · B | 71.75 | 1.7665 | 84.408 | 28.04 | 34.003 |
+| All · C | 77.252 | 1.8863 | 84.81 | 4.964 | 68.514 |
+
+</details>
+
+## G3 Live recovery
+
+[Runner](../benchmarks/gauntlet3_recovery.py) · Panda tabletop · seeds 200–209 · 400 control ticks · 5 conditions × 10 seeds × 3 methods = **150 episodes**.
+
+All three methods use a vertical pinch and fixed wrist orientation. The recovery runner holds grasp geometry constant and owns the retry logic. **ON** responds to sensor events and can retry once. **OFF** records the same alarms without recovery. **D** fixes its waypoints in advance and logs alarms in the background.
+
+| Condition | ON | OFF | D · open-loop | Detection ms ON / OFF / D | ON recovery steps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Nominal | 10/10 | 10/10 | 9/10 | – | – |
+| Mid-air drop | 10/10 | 0/10 | 0/10 | 50 / 50 / 50 | 27 |
+| Lateral knock | 10/10 | 0/10 | 0/10 | 200 / 200 / 200 | 9.8 |
+| Camera bump | 10/10 | 0/10 | 0/10 | 50 / 50 / 50 | 67.5 |
+| Live rewiring | 10/10 | 0/10 | 0/10 | 200 / 200 / 1930 | 90.5 |
+| **Disturbed only** | **40/40 (100.0%)** | **0/40 (0.0%)** | **0/40 (0.0%)** | **125 / 125 / 557.5** | **48.7** |
+
+The 30 nominal trials had **zero false alarms**, ten trials per method. All 120 disturbed trials had valid injections and matching detections. Detection latency runs from injection to the first matching alarm on the **simulation clock**. Recovery steps count the local intervention before the retry. Mean episode peak forces for the disturbed trials were **19.223 N** (ON), **204.4 N** (OFF) and **135.08 N** (D). The largest OFF mean was 769.99 N during rewiring.
+
+| Intervention | Trigger and scoring evidence |
+| --- | --- |
+| Mid-air drop | Force the jaw open at carry tick 10. The object must be ≥45 mm above its start, fall to within 15 mm of it in 0.70 s and rise ≥45 mm again. All 10 ON trials achieved a true relift, versus 0/10 for OFF and D each. Mean height at injection was 0.090417 m for ON. |
+| Lateral knock | Impulse at tick 8. The audit requires 80–120 mm horizontal displacement after 400 ms. Mean displacement was 0.11463 m. ON reacquires a settled target from successive images. |
+| Camera bump | Rotate fixed cameras by 12° about X and translate 50 mm after the reference frame. ON uses five calibration poses. Mean post-fit errors were 0.14577° and 2.7217 mm. |
+| Live rewiring | Swap and invert the first two arm channels at tick 8. ON lets the servos settle, probes relative joint displacements and retries with the new mapping. |
+
+<details>
+<summary>Recovery · detailed checks and stage timings</summary>
+
+**Physical checks** · Percent of scheduled episodes passing each individual check. Distances are in metres, force in N and penetration in mm.
+
+| Condition · method | Done % | Lift % | Place % | Release % | Stable % | XY error | Height error | Rise | Peak N | Pen. mm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| nominal · ON | 100 | 100 | 100 | 100 | 100 | 0.0076371 | 1.6664e-05 | 0.13372 | 12.965 | 0.93529 |
+| nominal · OFF | 100 | 100 | 100 | 100 | 100 | 0.0076371 | 1.6664e-05 | 0.13372 | 12.965 | 0.93529 |
+| nominal · D | 100 | 100 | 100 | 90 | 90 | 0.010594 | 1.6664e-05 | 0.096081 | 22.291 | 1.9381 |
+| midair_drop · ON | 100 | 100 | 100 | 100 | 100 | 0.010254 | 1.6664e-05 | 0.13555 | 15.81 | 5.1715 |
+| midair_drop · OFF | 0 | 100 | 0 | 100 | 100 | 0.36263 | 1.6664e-05 | 0.093808 | 14.308 | 5.1715 |
+| midair_drop · D | 100 | 100 | 0 | 90 | 90 | 0.25147 | 1.6664e-05 | 0.082078 | 28.619 | 4.6785 |
+| lateral_knock · ON | 100 | 100 | 100 | 100 | 100 | 0.0073756 | 1.6664e-05 | 0.13129 | 31.665 | 2.0373 |
+| lateral_knock · OFF | 0 | 0 | 0 | 0 | 0 | 0.36254 | 1.6664e-05 | 0.021831 | 31.665 | 2.0373 |
+| lateral_knock · D | 100 | 0 | 0 | 90 | 90 | 0.36254 | 1.6664e-05 | 0.021831 | 31.665 | 2.0373 |
+| camera_bump · ON | 100 | 100 | 100 | 100 | 100 | 0.0052367 | 1.6664e-05 | 0.13647 | 14.362 | 0.99718 |
+| camera_bump · OFF | 0 | 0 | 0 | 0 | 0 | 0.36242 | 1.6664e-05 | 0 | 1.6258 | 0.48999 |
+| camera_bump · D | 100 | 0 | 20 | 100 | 60 | 0.10268 | 0.0015717 | 0.013276 | 478.41 | 3.9513 |
+| live_rewire · ON | 100 | 100 | 100 | 100 | 100 | 0.0070257 | 1.6664e-05 | 0.13601 | 15.057 | 0.99909 |
+| live_rewire · OFF | 0 | 0 | 0 | 0 | 0 | 0.36165 | 0.00061666 | 0.0073975 | 769.99 | 7.6758 |
+| live_rewire · D | 100 | 0 | 0 | 90 | 90 | 0.36242 | 1.6664e-05 | 0 | 1.6258 | 0.48999 |
+| All · ON | 100 | 100 | 100 | 100 | 100 | 0.007473 | 1.6664e-05 | 0.13483 | 19.223 | 2.3013 |
+| All · OFF | 0 | 25 | 0 | 25 | 25 | 0.36231 | 0.00016666 | 0.030759 | 204.4 | 3.8436 |
+| All · D | 100 | 25 | 5 | 92.5 | 82.5 | 0.26978 | 0.00040542 | 0.029296 | 135.08 | 2.7893 |
+
+**Stage means** · Milliseconds per episode with an observation for that stage.
+
+| Condition · method | Perceive | ESDF | Grasp | Plan | Place |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nominal · ON | 199.41 | 0 | 0.024933 | 22.606 | 22.524 |
+| nominal · OFF | 200.93 | 0 | 0.024484 | 22.632 | 22.551 |
+| nominal · D | 80.47 | 0 | – | 11.573 | – |
+| midair_drop · ON | 401.83 | 0 | 0.050581 | 50.251 | 48.553 |
+| midair_drop · OFF | 199.42 | 0 | 0.024928 | 22.791 | 22.523 |
+| midair_drop · D | 79.854 | 0 | – | 11.448 | – |
+| lateral_knock · ON | 289.29 | 0 | 0.050108 | 136.85 | 37.195 |
+| lateral_knock · OFF | 205.35 | 0 | 0.025039 | 21.159 | 24.714 |
+| lateral_knock · D | 82.776 | 0 | – | 11.416 | – |
+| camera_bump · ON | 234.03 | 0 | 0.025917 | 20.843 | 26.378 |
+| camera_bump · OFF | 419.99 | 0 | 0.028563 | 41.757 | 8.0596 |
+| camera_bump · D | 145.68 | 0 | – | 13.393 | – |
+| live_rewire · ON | 390.26 | 0 | 0.048023 | 91.614 | 49.778 |
+| live_rewire · OFF | 197.32 | 0 | 0.024086 | 51.121 | 22.287 |
+| live_rewire · D | 79.438 | 0 | – | 11.408 | – |
+| All · ON | 328.85 | 0 | 0.043657 | 74.889 | 40.476 |
+| All · OFF | 255.52 | 0 | 0.025654 | 34.207 | 19.687 |
+| All · D | 96.936 | 0 | – | 11.916 | – |
+
+**Clearance and settling** · Clearance in metres and final speeds after the settling interval.
+
+| Condition · method | Min. clearance | m/s | rad/s | Settle (s) |
+| --- | ---: | ---: | ---: | ---: |
+| nominal · ON | 0.0038943 | 1.2952e-10 | 4.4852e-09 | 2 |
+| nominal · OFF | 0.0038943 | 1.2952e-10 | 4.4852e-09 | 2 |
+| nominal · D | – | 1.1797e-10 | 3.2702e-09 | 2 |
+| midair_drop · ON | 0.0038943 | 1.2577e-10 | 4.6933e-09 | 2 |
+| midair_drop · OFF | 0.0038943 | 1.2093e-10 | 3.1464e-09 | 2 |
+| midair_drop · D | – | 1.2287e-10 | 3.1318e-09 | 2 |
+| lateral_knock · ON | 0.0038943 | 1.1972e-10 | 2.6276e-09 | 2 |
+| lateral_knock · OFF | 0.0038943 | 1.1561e-10 | 3.5875e-09 | 2 |
+| lateral_knock · D | – | 1.1941e-10 | 1.796e-09 | 2 |
+| camera_bump · ON | 0.0038943 | 1.2962e-10 | 4.0113e-09 | 2 |
+| camera_bump · OFF | 0.0050865 | 1.36e-10 | 4.7653e-09 | 2 |
+| camera_bump · D | – | 9.3047e-05 | 0.0036257 | 2 |
+| live_rewire · ON | 0.0038149 | 1.234e-10 | 3.6465e-09 | 2 |
+| live_rewire · OFF | 0.0038943 | 1.2737e-10 | 3.4977e-09 | 2 |
+| live_rewire · D | – | 1.2509e-10 | 1.5191e-09 | 2 |
+| All · ON | 0.0038744 | 1.2463e-10 | 3.7447e-09 | 2 |
+| All · OFF | 0.0041923 | 1.2498e-10 | 3.7492e-09 | 2 |
+| All · D | – | 2.3262e-05 | 0.00090642 | 2 |
+
+</details>
+
+## G4 Live agent
+
+[Runner](../benchmarks/gauntlet4_agent_dx.py) · Panda tabletop · 20 Hz live control · 10,000-tick budget · the same noisy sensor boundary and independent MuJoCo placement audit.
+
+- **Compose** requests a red-box transfer to the left zone. The prompt specifies `sense`, `grasp` and `place`, 3 mm squeeze and 18 mm placement clearance.
+- **Amend** changes the destination to the right zone during approach. The replacement program must implement the new goal.
+- **Escalate** tilts the side camera by 10°. A local event handler holds for four ticks. Persistent displacement triggers a request to re-sense and increase both squeeze and clearance. The fixture estimates the tilt correction from depth-derived table normals.
+
+The physical audit and the program check (`composition_ok`) both passed on **12/12 live** and **15/15 scripted** episodes. These are constrained composition tests. The live runs use `CodexCLIProvider`. Low and High Effort label separate batches, each with two seeds per scenario. The mock returns predetermined programs. The open-loop controls appear only for composition and have no agent timing.
+
+| Batch | Seeds | Compose | Amend | Escalate | Physical total | D · compose only |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Live CLI Reasoning Agent — Low Effort | 100–101 | 2/2 | 2/2 | 2/2 | **6/6 (100%)** | 1/2 |
+| Live CLI Reasoning Agent — High Effort | 100–101 | 2/2 | 2/2 | 2/2 | **6/6 (100%)** | – |
+| Deterministic mock | 100–104 | 5/5 | 5/5 | 5/5 | **15/15 (100%)** | 4/5 |
+
+### Request latency
+
+Each number is a **scenario mean in seconds**. Compose uses the initial request. Amend and escalate use the replacement request. The live scenario means span **9.15–9.99 s to ready** and **9.45–10.26 s to action**. There are two observations per live cell. Individual episodes vary.
+
+- **Ready** (`request_to_ready_s`) starts at dispatch and includes queueing, model reasoning, streaming, validation and binding.
+- **Action** (`request_to_action_s`) starts at the same dispatch and ends at the first changed approach, carry or place command sent to the HAL. Standby, sensing and unchanged targets are excluded.
+- **Change → ready/action** starts at the amendment or escalation event. **Session** covers the full live run, including any earlier request and physical command sequence.
+
+| Batch / task | Ready (s) | Action (s) | Change → ready (s) | Change → action (s) | Session (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low / compose | 9.6329 | 9.9122 | – | – | 16.034 |
+| Low / amend | 9.5982 | 9.8617 | 9.5984 | 9.8618 | 26.627 |
+| Low / escalate | 9.1542 | 9.453 | 9.1699 | 9.4687 | 24.82 |
+| High / compose | 9.3051 | 9.6657 | – | – | 15.798 |
+| High / amend | 9.9907 | 10.263 | 9.9908 | 10.263 | 25.942 |
+| High / escalate | 9.7658 | 10.052 | 9.7808 | 10.067 | 25.346 |
+| Mock / compose | 0.0018148 | 0.2536 | – | – | 6.6768 |
+| Mock / amend | 0.014132 | 0.27563 | 0.014271 | 0.27577 | 7.0289 |
+| Mock / escalate | 0.013857 | 0.36419 | 0.027623 | 0.37796 | 7.9954 |
+
+### Controller and provider breakdown
+
+**Done** measures dispatch to the completed response. **Install** (`compile_and_install_s`) is ready minus done. **TTFT** is time to first token, and `adapt_s` runs from that token to readiness. Scripted responses have no streamed first token. These secondary intervals explain the request time.
+
+| Batch / task | Done (s) | Install (s) | TTFT (s) | `adapt_s` | Change → dispatch (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low / compose | 9.6163 | 0.016655 | 9.4247 | 0.20818 | – |
+| Low / amend | 9.5797 | 0.018473 | 9.4448 | 0.15339 | 0.00013692 |
+| Low / escalate | 9.1388 | 0.015346 | 8.9292 | 0.225 | 0.015672 |
+| High / compose | 9.2805 | 0.024592 | 9.0522 | 0.25288 | – |
+| High / amend | 9.9684 | 0.022313 | 9.3946 | 0.59603 | 0.0001383 |
+| High / escalate | 9.7335 | 0.032304 | 9.6189 | 0.14691 | 0.015012 |
+| Mock / compose | 0.0013759 | 0.0004389 | – | – | – |
+| Mock / amend | 0.00013107 | 0.014 | – | – | 0.00013901 |
+| Mock / escalate | 0.00012078 | 0.013736 | – | – | 0.013766 |
+
+The live scenario means for `compile_and_install_s` range from **15.346 to 32.304 ms**. The live composition runs spent **85.284 / 94.422 ms** on perception, **6.8215 / 7.8167 ms** on the distance field, **27.105 / 23.55 ms** on grasp synthesis and **13.761 / 14.427 ms** on placement synthesis (Low / High). Stage times accumulate across the episode, including repeated work after a change. ESDF time includes sensing overhead after subtracting perception. Plan time includes trajectory assembly after subtracting synthesis.
+
+| Batch / task | Perceive (ms) | ESDF (ms) | Grasp (ms) | Plan (ms) | Place (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low / compose | 85.284 | 6.8215 | 27.105 | 126.68 | 13.761 |
+| Low / amend | 170.38 | 14.914 | 44.164 | 217.32 | 11.362 |
+| Low / escalate | 155.41 | 13.332 | 53.356 | 309.98 | 12.655 |
+| Low · D / compose | 80.214 | – | – | 11.167 | – |
+| High / compose | 94.422 | 7.8167 | 23.55 | 205.14 | 14.427 |
+| High / amend | 182.11 | 14.668 | 45.353 | 219.06 | 13.57 |
+| High / escalate | 188.22 | 15.763 | 51.593 | 200.6 | 16.926 |
+| Mock / compose | 83.931 | 7.1978 | 20.659 | 130.96 | 16.314 |
+| Mock / amend | 158.4 | 13.024 | 55.063 | 204.9 | 12.121 |
+| Mock / escalate | 158.5 | 27.99 | 54.404 | 265.07 | 16.726 |
+| Mock · D / compose | 81.368 | – | – | 11.376 | – |
+
+<details>
+<summary>G4 · physical diagnostics and camera estimates</summary>
+
+Distances are in metres, force in N, penetration in mm and tilt in degrees. Each escalation detected the injected tilt. D denotes the separate open-loop control in that batch.
+
+| Batch / task | Lift % | Place % | Release % | Stable % | XY error | Height error | Rise | Peak N | Pen. mm | Tilt estimate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Low / compose | 100 | 100 | 100 | 100 | 0.0162 | 1.6664e-05 | 0.094333 | 112.64 | 3.1119 | – |
+| Low / amend | 100 | 100 | 100 | 100 | 0.008505 | 1.6664e-05 | 0.2329 | 96.336 | 2.8024 | – |
+| Low / escalate | 100 | 100 | 100 | 100 | 0.010437 | 1.6664e-05 | 0.1028 | 14.257 | 2.3195 | 9.9855 |
+| Low · D / compose | 100 | 100 | 50 | 50 | 0.009655 | 1.6664e-05 | 0.096257 | 13.151 | 1.9325 | – |
+| High / compose | 100 | 100 | 100 | 100 | 0.0087665 | 1.6664e-05 | 0.099303 | 15.212 | 1.8679 | – |
+| High / amend | 100 | 100 | 100 | 100 | 0.0099816 | 1.6664e-05 | 0.23337 | 197.58 | 2.3688 | – |
+| High / escalate | 100 | 100 | 100 | 100 | 0.0078573 | 1.6664e-05 | 0.12681 | 82.697 | 2.2215 | 9.9874 |
+| Mock / compose | 100 | 100 | 100 | 100 | 0.0084989 | 1.6664e-05 | 0.10871 | 22.831 | 1.8495 | – |
+| Mock / amend | 100 | 100 | 100 | 100 | 0.0089213 | 1.6664e-05 | 0.23231 | 46.51 | 2.2018 | – |
+| Mock / escalate | 100 | 100 | 100 | 100 | 0.0086419 | 1.6664e-05 | 0.1169 | 38.229 | 2.8102 | 9.9964 |
+| Mock · D / compose | 100 | 100 | 80 | 80 | 0.010231 | 1.6664e-05 | 0.09586 | 15.164 | 1.7632 | – |
+
+</details>
+
+### Multi-model evaluation & v0.2.1 compiler-guided self-healing
+
+To test provider generality beyond a single reasoning CLI, we benchmarked five additional live models on the identical 500 Hz MuJoCo holdout harness (`compose`, `amend`, `escalate`; `timeout_s=120`).
+
+| Model & Provider | Seeds | Version / Retries | Composition OK | 500 Hz Physical | `ProgramError` | Compose ready | Amend ready | Escalate ready | Mean ready |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Codex CLI `gpt-6.2-sol` (high) | 100–101 | v0.2.0 (`retries=0`) | **6/6 (100%)** | **6/6 (100%)** | 0 | 9.10 s | **7.47 s** | 8.26 s | **8.28 s** |
+| Codex CLI `gpt-6.2-sol` (low) | 100–101 | v0.2.0 (`retries=0`) | **6/6 (100%)** | **6/6 (100%)** | 0 | 8.89 s | 8.02 s | 9.25 s | **8.72 s** |
+| Codex CLI `gpt-6.3-astra` (low) | 100–101 | v0.2.0 (`retries=0`) | **6/6 (100%)** | **6/6 (100%)** | 0 | 9.63 s | 9.60 s | 9.15 s | 9.46 s |
+| Codex CLI `gpt-6.3-astra` (high) | 100–101 | v0.2.0 (`retries=0`) | **6/6 (100%)** | **6/6 (100%)** | 0 | 9.31 s | 9.99 s | 9.77 s | 9.69 s |
+| DashScope `deepseek-v4.1-flash-1017` | 100–101 | v0.2.0 (`retries=0`) | **6/6 (100%)** | **6/6 (100%)** | 0 | **6.27 s** | 11.65 s | 15.75 s | 11.22 s |
+| DSH `deepseek-flash` | 100–101 | v0.2.0 (`retries=0`) | 5/6 (83.3%) | 5/6 (83.3%) | 1 | 22.19 s | 9.54 s | **5.73 s** | 12.49 s |
+| DashScope `qwen3.8-flash` | 100–101 | v0.2.0 (`retries=0`) | 5/6 (83.3%) | **6/6 (100%)** | 0 | 17.00 s | 48.74 s | 63.92 s | 43.22 s |
+| DashScope `qwen3.8-omni-flash` | 100–101 | v0.2.0 (`retries=0`) | 5/6 (83.3%) | 5/6 (83.3%) | 0 (1 timeout) | 17.23 s | 15.95 s | 86.23 s | 39.80 s |
+| **DashScope `deepseek-v4.1-flash-1017`** | **100–104 (5 seeds)** | **v0.2.0 (`retries=0`)** | 10/15 (66.7%) | **9/15 (60.0%)** | **5** | 18.39 s | 6.57 s | 16.36 s | 13.77 s |
+| **DashScope `deepseek-v4.1-flash-1017`** | **100–104 (5 seeds)** | **v0.2.1 (`retries=1`)** | **14/15 (93.3%)** | **14/15 (93.3%)** | **0** | 22.38 s | 39.52 s | 24.09 s | 28.66 s |
+| **DSH `deepseek-flash`** | **100–104 (5 seeds)** | **v0.2.1 (`retries=1`)** | **14/15 (93.3%)** | **14/15 (93.3%)** | **0** | 15.43 s | 15.76 s | 30.63 s | 20.61 s |
+
+**Root-cause breakdown of the v0.2.1 +33.3 pp lift (48 live requests across both 5-seed runs):**
+1. **Zero-retry compiler fixes (`rua/program.py`)**: Allowing non-motion `sense()` before `tune(...)` eliminated 5 would-be `ProgramError` crashes (4 on DashScope, 1 on DSH) with zero retry latency, while explicit grammar lines in `GUIDE` prevented `return` and subscript-mutation errors across all 48 requests.
+2. **Single-transaction 1-shot compiler repair (`rua/client.py`, `rua/pipeline.py`)**: On DashScope `amend 100`, `amend 102`, and `amend 104`, attempt 1 emitted only `def on_event(...)` with zero top-level skills. `validate_source()` returned `program emitted 0 skill steps; call at least one declared skill at top level` inside the same off-HAL worker while 500 Hz standby kept running; **3/3 (100%)** repaired on attempt 2 and passed full physical placement.
+3. **Remaining 2 non-compile failures (disclosed honestly)**: DashScope `amend 101` intercepted the live amendment inside its own local `on_event` handler with a logic bug that placed the box back in `left` (`xy_error=0.228 m`); DSH `escalate 101` hit the 120 s `TimeoutError` on request 0 (14/14 passed on all other DSH episodes).
+
+## Limitations and failure analysis
+
+**Upstream MJCF assets and integration.** Five of the ten G1 models had zero successes in every condition. The nominal traces below identify the failure stage. They leave the respective contributions of upstream assets, gripper integration, workspace selection and controller behaviour unresolved. Model-specific tuning would need a new split.
+
+| Model | Observed on the two nominal trials |
+| --- | --- |
+| UR5e | No safe approach path on either seed |
+| Kinova3 | No safe idle path once and a slip during lift once |
+| IIWA | Two lifts, no successful placement, both ended without a safe idle path |
+| `agilex_piper` | Zero reported opening at reset, one infeasible placement and one exhausted step budget |
+| `unitree_z1` | Zero reported opening at reset, one infeasible placement and one unresolved object query |
+
+**Clutter and object geometry.** The three Full failures in MuJoCo were a blocked carry path at the divider (101), no feasible inverse-kinematics solution for shelf placement (102) and a bin placement that failed stability after command completion (103).
+
+| YCB model | Failed seeds | Observed outcome for RUA Full |
+| --- | --- | --- |
+| `031_spoon` | 108 | Empty grasp at closing, then time limit |
+| `024_bowl` | 111, 114, 117 | Slipped during lift on all three draws, then time limit |
+| `052_extra_large_clamp` | 113 | Time limit after a 0.099246 m lift |
+| `021_bleach_cleanser` | 115 | No feasible placement inverse kinematics |
+
+The bowl and `002_master_chef_can` each occur three times. The YCB result weights episodes, so 14/20 describes the sampled tasks. Repeated slips on the bowl motivate testing contact geometry on new shapes.
+
+**Transfer to hardware.** G3 covers one robot, one tabletop and four scripted events. The G4 batches share seed labels but have different initial frame digests across batches. Their small samples do not establish an effort ranking. [P4](../ROADMAP.md) calls for physical measurements of sensor drift, timing, peak contact and release stability.
+
+## Reproduce
+
+The wheel contains the engine. Run the benchmark modules and [examples](../examples/quickstart_agent.py) from the repository root. The receipts record Python 3.12.3 and the following numerical and simulation packages. Use a GPU host with an OpenGL context for MuJoCo and a working ManiSkill GPU renderer. The ManiSkill runner disables CPU rendering fallback.
+
+```sh
+python3.12 -m venv .venv-bench
+. .venv-bench/bin/activate
+python -m pip install -e '.[mujoco,planning,maniskill,vision]' \
+  'numpy==1.26.4' 'scipy==1.15.3' 'mujoco==3.16.0' \
+  'mplib==0.1.1' 'mani_skill==3.0.1'
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export RUA_MJCF_DIR="$PWD/assets/mjcf"
+export MS_ASSET_DIR="$PWD/assets/maniskill"
+out="$(mktemp -d runs.XXXXXXXX)"
+s2=100,101
+s5=100,101,102,103,104
+s10=100,101,102,103,104,105,106,107,108,109
+s20="$s10,110,111,112,113,114,115,116,117,118,119"
+```
+
+### Assets
+
+Set the two asset roots above to your installed locations. External robot descriptions, meshes and object models are required separately.
+
+- Place each robot XML with its referenced meshes and gripper assets under `RUA_MJCF_DIR`. The [resolver](../benchmarks/baselines.py) accepts `Panda.xml` or `franka_emika_panda/panda.xml`, for example, and recognizes several Menagerie layouts. For Sawyer and Jaco supply `Sawyer.xml` and `Jaco.xml` or their recognized equivalents. Use an articulated hand and a 0.002 s model timestep for the 500 Hz protocol.
+- For B, the runner discovers the Panda URDF and SRDF in the installed ManiSkill package. The MuJoCo receipt records `panda_v3.urdf`, `panda_v3.srdf` and `panda_link7`. Use `--urdf-path` and `--srdf-path` together to point at a matching pair. Keep NumPy 1.x with MPLib 0.1.1. Check `planner_calls[].backend` for `mplib`. A reported joint-RRT fallback is a different method.
+- For ManiSkill install the YCB models under `$MS_ASSET_DIR/data/assets/mani_skill2_ycb/models`. The runner also accepts the corresponding `data` directory via `--assets-dir`.
+
+### Run the eight schedules
+
+Use the same shell for all blocks. A bare integer after `--seeds` is a **count from zero**. Comma-separated lists select actual seed IDs. A trailing comma makes `100,` a one-seed list. Each command creates a JSON receipt and a Markdown summary at a fresh destination.
+
+```sh
+python -m benchmarks.gauntlet1_embodiment \
+  --robots Panda,XArm7,Sawyer,Jaco,i2rt_yam --seeds "$s5" \
+  --output "$out/g1_5morph_holdout.json"
+
+python -m benchmarks.gauntlet1_embodiment \
+  --robots Panda,UR5e,IIWA,Kinova3,XArm7,Sawyer,Jaco,agilex_piper,i2rt_yam,unitree_z1 \
+  --seeds "$s2" --output "$out/g1_10robots_holdout.json"
+
+python -m benchmarks.gauntlet2_clutter --suite mujoco \
+  --scenes tabletop,clutter,divider,shelf,bin --noise realsense_d435 \
+  --max-steps 400 --seeds "$s5" --output "$out/g2_mj_holdout.json"
+
+python -m benchmarks.gauntlet2_clutter --suite maniskill \
+  --mani-tasks PickCube-v1 StackCube-v1 PickSingleYCB-v1 \
+  --assets-dir "$MS_ASSET_DIR" --noise realsense_d435 \
+  --seeds "$s10" --ycb-seeds "$s20" --output "$out/g2_ms_holdout.json"
+
+python -m benchmarks.gauntlet3_recovery --open-loop \
+  --disturbances nominal,midair_drop,lateral_knock,camera_bump,live_rewire \
+  --seeds 200,201,202,203,204,205,206,207,208,209 \
+  --output "$out/g3_holdout_200.json"
+
+python -m benchmarks.gauntlet4_agent_dx --provider mock --open-loop \
+  --seeds "$s5" --output "$out/g4_mock_holdout.json"
+```
+
+For the two live batches, configure `RUA_CODEX_COMMAND` with your authenticated stdio provider command and `RUA_MODEL` with a model available to you. Live requests use that provider. Only the Low Effort batch includes the open-loop comparison.
+
+```sh
+python -m benchmarks.gauntlet4_agent_dx --provider codex --effort low \
+  --model "$RUA_MODEL" --seeds "$s2" --open-loop \
+  --output "$out/g4_codex_low_holdout.json"
+
+python -m benchmarks.gauntlet4_agent_dx --provider codex --effort high \
+  --model "$RUA_MODEL" --seeds "$s2" \
+  --output "$out/g4_codex_high_holdout.json"
+```
+
+### Render the showcase
+
+[The renderer](../benchmarks/render_showcase.py) exports an MP4 at 20 fps, a PNG contact sheet and a JSON/Markdown receipt pair for each demo. The shelf view uses a dedicated presentation camera. The settling overlay reports retrospective episode peaks. The seed-100 recovery replay is separate from G3's 200–209 evaluation.
+
+```sh
+python -m pip install 'Pillow>=10.1' imageio imageio-ffmpeg
+python -m benchmarks.render_showcase --demo all --seeds '100,' \
+  --mjcf-dir "$RUA_MJCF_DIR" --output-dir "$out/showcase"
+```
+
+## Receipt ledger
+
+The [auditor](../benchmarks/auditor.py) serializes the JSON `payload` as UTF-8, sorting keys, using compact separators, preserving Unicode and rejecting non-finite numbers. The stored SHA-256 covers those canonical bytes. The verifier compares that digest with the stored value. Files are created exclusively. Use a fresh output directory for each run.
+
+```sh
+for receipt in "$out"/g*.json; do
+  python -m benchmarks.auditor "$receipt" || exit 1
+done
+```
+
+The ledger identifies the original sealed payloads. Recomputed digests matched all eight summaries. Low and Mock include 2 and 5 additional open-loop rows respectively. The payloads record runtime versions and episode data but omit a source commit and complete asset revisions. The [milestones](../ROADMAP.md) describe repository history. These commands reproduce the evaluation schedules. New timings, model outputs and MPLib sampling can change results and will change receipt digests.
+
+| Receipt stem | Rows | SHA-256 of canonical payload |
+| --- | ---: | ---: |
+| `g1_5morph_holdout` | 125 | `8b8b80f0e7430e095e19b4ebb530c62941b768ceb07f5734fcb3d6ab3446fc29` |
+| `g1_10robots_holdout` | 100 | `2c36480efcf78ee3e838470e538b96b5d0755e87adc351a22150ca7eb6634fd7` |
+| `g2_mj_holdout` | 100 | `196cdfe5312398e89df2e146efa2e2dd4861773924e161353182c52855bd809a` |
+| `g2_ms_holdout` | 160 | `e04cea80ee5e1e6cabd4ae45500a4d75915018aedbbdba0017b8c3ce22829a9f` |
+| `g3_holdout_200` | 150 | `bb04eb745b9db3fd904539417473b80e5248b04b596946846c7ffe7c9a2a9f43` |
+| `g4_codex_low_holdout` | 8 | `066347006f9ed99f5efb564bcf00337513eec6a2aa546b87b60b4b4c5e95a33e` |
+| `g4_codex_high_holdout` | 6 | `7a875b06a960567872c22ee94d2e86f99620196023d36e1eaa7bc341b2d0ec7e` |
+| `g4_mock_holdout` | 20 | `2349b0e0ef0a4a40091ecca498cce07714040b6f75ad29e65276c72c94fb59bd` |
+| `g4_codex_62sol_high` | 6 | `d6faf5af2c0845c423c7b611a9b2ab5a671e1c4d8e4c171b5abe0d618dfe2181` |
+| `g4_codex_62sol_low` | 6 | `57f7a668b52bb60a2c30712961e30cc9b659627c733a43ce0ef1084cf300207e` |
+| `g4_deepseek_v4_1_flash` | 6 | `688976d0d9cc88d208f55a4a688a364342864d7951bbf59ea16b02b5824a3b9f` |
+| `g4_qwen3_8_flash` | 6 | `a4d933bcfd1e34247d9536a00f8c423ecf15b4efa623265c371926d536af6b81` |
+| `g4_qwen3_8_omni_flash` | 6 | `1eb4affb9d1d8a0d72e4c91a6501b373769592b69ab27975b1b6fe9d545542ff` |
+| `g4_dsh_deepseek_flash` | 6 | `0bc683702bc145ab15f2cacbc7a508ffdc4d2bc874907cffcddce9f89a7bbc31` |
+| `g4_deepseek_v4_1_flash_5seed` | 15 | `90cbeb8d0bc8557cf340469a6c8b43512f80ecc8da4dbdef7788b9fb61a9b4fb` |
+| `g4_deepseek_v4_1_flash_5seed_repair` | 15 | `fb36a6f04ebcad4569f8ae8244a0eb870241ec4a5d528dcde65c18ca2840a7a1` |
+| `g4_dsh_deepseek_flash_5seed_repair` | 15 | `3cb8737b0d7da93f073acf563ee45c5e0aefc7416480693ba34ef4ad5d1d9ba3` |

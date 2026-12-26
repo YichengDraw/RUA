@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rua-pick-place"
+version = "0.2.1"
+description = "Drop-in universal grasp and place engine: zero-calibration morphology, real-noise 6-DoF grasp/place, 3D ESDF planning, live 500 Hz recovery, and compiler-guided self-healing LLM agents"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/YichengDraw/RUA"
+Repository = "https://github.com/YichengDraw/RUA"
+Issues = "https://github.com/YichengDraw/RUA/issues"
+
+[project.optional-dependencies]
+geom = ["scipy>=1.11"]
+vision = ["scipy>=1.11", "opencv-python-headless>=4.8"]
+vfm = ["torch>=2.2", "transformers>=4.40"]
+mujoco = ["mujoco>=3.1", "scipy>=1.11"]
+maniskill = ["mani_skill>=3.0", "gymnasium>=0.29", "scipy>=1.11"]
+planning = ["scipy>=1.11", "mplib>=0.1"]
+hardware = ["scipy>=1.11"]
+test = ["pytest>=8", "scipy>=1.11"]
+all = ["scipy>=1.11", "opencv-python-headless>=4.8", "mujoco>=3.1"]
+
+[project.scripts]
+rua = "rua.cli:main"
+rua-score = "rua.score:main"
+
+[tool.setuptools.packages.find]
+include = ["rua", "rua.*"]
+exclude = ["archive", "archive.*", "benchmarks", "benchmarks.*", "tests", "tests.*", "tools", "tools.*"]
+namespaces = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/unit"]
+norecursedirs = ["archive", "build", "dist"]
+addopts = "--strict-markers"
+
+[tool.ruff]
+extend-exclude = ["archive"]

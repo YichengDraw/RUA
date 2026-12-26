@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+.venv*
+*.egg-info/
+.dist/
+build/
+dist/
+.DS_Store
+runs/
+logs/
+*.mp4

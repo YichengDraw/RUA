@@ -504,34 +504,39 @@ class CompliantMatingController:
                 if advance == target_depth_m and servo.last_advance <= 0.00001:
                     raise _Stopped("unstable_contact")
 
-            if touchdown:
-                if not enable_spiral_search:
-                    raise _Stopped("blocked_at_entry")
-                contact = p + contact_axial * n
+            def run_spiral(
+                base_center: np.ndarray,
+                ref_axial: float,
+                spiral_policy: SpiralSearchPolicy,
+            ) -> np.ndarray:
+                nonlocal searched, tilt
                 preload = min(preload_m, target_depth_m)
                 if not side and servo.jaw_spread() > 0.001:
-                    servo.move(contact - (0.001 if servo.tendon else 0.003) * n, R)
+                    servo.move(base_center - (0.001 if servo.tendon else 0.003) * n, R)
                 # Spend spare ticks on unloaded transfers for a held upright
                 # peg. Keep one light probe per remaining sample and leave
                 # room for seating, unloading, and the optional release.
                 lift_ticks = 0
+                finish = int(np.ceil(target_depth_m / SEATING_STEP_M)) + 1
+                if release_after:
+                    finish += RELEASE_TICKS
                 if servo.holding and not side:
-                    finish = int(np.ceil(target_depth_m / SEATING_STEP_M)) + 1
-                    if release_after:
-                        finish += RELEASE_TICKS
                     budget = max(0, max_steps - servo.steps - finish)
-                    lift_ticks = budget - sum(1 for _ in islice(policy, budget))
-                for du, dv in policy:
+                    n_samples = sum(1 for _ in islice(spiral_policy, budget))
+                    spare = max(0, budget - n_samples)
+                    lift_ticks = spare // 2 if servo.tendon else spare
+                local_searched = 0
+                for du, dv in spiral_policy:
                     tilt = float(np.clip(chamfer_tilt_deg, -searched - 1, searched + 1))
                     lead = chamfer_tilt_rotation(n, u, tilt) @ R
-                    target = contact + du * u + dv * v
-                    if searched < lift_ticks:
-                        lift = 0.0006 if servo.tendon else 0.001
-                        if axial() > contact_axial + 0.0003 and servo.steps + finish + 4 < max_steps:
+                    target = base_center + du * u + dv * v
+                    if local_searched < lift_ticks:
+                        lift = 0.0014 if servo.tendon else 0.001
+                        if axial() > ref_axial + 0.0006 and servo.steps + finish + 4 < max_steps:
                             # Lift straight out of a partial bore-lip catch before
                             # shifting laterally so the peg never snags or pivots.
                             servo.move(
-                                servo.pose.p - (axial() - contact_axial + lift) * n, lead,
+                                servo.pose.p - (axial() - ref_axial + lift) * n, lead,
                             )
                         servo.move(target - lift * n, lead)
                     if side:
@@ -540,25 +545,41 @@ class CompliantMatingController:
                         probe = min(preload, SEATING_STEP_M / response)
                     else:
                         # Allow for the gap after lifting the upright peg.
-                        gap = max(0., contact_axial - axial())
-                        probe = min(preload, (0.00045 + (1 - response) * gap) / response)
+                        gap = max(0., ref_axial - axial())
+                        base_probe = 0.00085 if servo.tendon else 0.00045
+                        probe = min(preload, (base_probe + (1 - response) * gap) / response)
                     servo.move(target + probe * n, lead)
                     searched += 1
+                    local_searched += 1
                     # Load the peg progressively only while it advances. On a
                     # flat face the next lateral sample is due immediately.
+                    descended = False
+                    rim_thresh = 0.00055 if servo.tendon else 0.00035
                     for _ in range(0 if side else 4):
-                        drop = axial() - contact_axial
-                        if (drop <= 0.00035 or servo.obs_step <= 0.00005
-                                or round(drop, 6) >= monitor.drop_threshold_m):
+                        drop = axial() - ref_axial
+                        if round(drop, 6) >= monitor.drop_threshold_m:
+                            break
+                        if drop <= rim_thresh:
+                            # After an unloaded lift on a tendon jaw, allow at most
+                            # one extra tick if the wrist is still above the rim.
+                            if servo.tendon and not descended and drop < 0.0 and servo.obs_step > 0.00025:
+                                descended = True
+                                servo.move(target + probe * n, lead)
+                                continue
+                            break
+                        if servo.obs_step <= 0.00005:
                             break
                         servo.move(target + min(preload, drop + 0.002) * n, lead, guarded=True)
                     # Freeze the search even when the side load is too large
                     # to count as clean engagement. Unload before seating.
-                    if round(axial() - contact_axial, 6) >= monitor.drop_threshold_m:
-                        engagement = np.array([du, dv])
-                        break
-                else:
-                    raise _Stopped("search_exhausted")
+                    if round(axial() - ref_axial, 6) >= monitor.drop_threshold_m:
+                        return np.array([du, dv])
+                raise _Stopped("search_exhausted")
+
+            if touchdown:
+                if not enable_spiral_search:
+                    raise _Stopped("blocked_at_entry")
+                engagement = run_spiral(p + contact_axial * n, contact_axial, policy)
 
             # Keep the first capture in the trace even while relaxing side load.
             offset = engagement.copy()
@@ -582,6 +603,8 @@ class CompliantMatingController:
 
             reason = "seated"
             min_depth = (0.875 if compliant or not side else 0.70) * target_depth_m
+            resumed_spiral = False
+            shallow_wedges = 0
             while depth < target_depth_m - 0.0001:
                 if compliant:
                     # Follow the constrained shaft smoothly. Servo lag can
@@ -603,6 +626,29 @@ class CompliantMatingController:
                 if shaft_binding(depth) or monitor.detect_wedge(
                     servo.obs_step, servo.cmd_step, float(np.linalg.norm(servo.error)), servo.effort
                 ):
+                    if (not side and enable_spiral_search and not resumed_spiral
+                            and depth < 0.010):
+                        shallow_wedges += 1
+                        if shallow_wedges >= 2:
+                            # Repeated stalls inside a shallow counterbore/mouth
+                            # indicate an offset inner bore under a stepped rim.
+                            # Resume spiral search on the counterbore floor.
+                            resumed_spiral = True
+                            ledge_axial = axial()
+                            ledge_offset = plane.T @ (servo.pose.p - origin)
+                            servo.seating = False
+                            R_seat = R
+                            sub_policy = SpiralSearchPolicy(min(search_radius_m, 0.010), spiral_pitch_m)
+                            delta_uv = run_spiral(
+                                p + ledge_axial * n + plane @ ledge_offset,
+                                ledge_axial,
+                                sub_policy,
+                            )
+                            engagement = ledge_offset + delta_uv
+                            offset = engagement.copy()
+                            servo.seating = True
+                            depth = capture_depth()
+                            continue
                     offset, depth = unload_wedge(depth)
 
             # Unload the final PD setpoint at the measured wrist pose with

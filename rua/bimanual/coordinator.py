@@ -79,12 +79,12 @@ def _frame(approach, closing) -> np.ndarray:
     return np.column_stack((x, np.cross(z, x), z))
 
 
-def _square_axis(points: np.ndarray) -> np.ndarray:
+def _square_axis(points: np.ndarray, *, trim: float = 0.01) -> np.ndarray:
     """Closest face normal to +X. Square parts have no reliable PCA yaw."""
     angles = np.deg2rad(np.arange(-45, 45))
     axes = np.array([np.cos(angles), np.sin(angles)])
     both = np.column_stack((axes, np.stack((-axes[1], axes[0]))))
-    lo, hi = np.quantile(points[:, :2] @ both, [0.01, 0.99], axis=0)
+    lo, hi = np.quantile(points[:, :2] @ both, [trim, 1.0 - trim], axis=0)
     a, b = np.split(hi - lo, 2)
     return np.r_[axes[:, np.argmin(a * b)], 0.]
 
@@ -429,6 +429,42 @@ class _Episode:
                 max_step_rad=self.owner.max_step_rad, control_hz=self.obs.control_hz,
                 allow_retract=True,
             )
+            if not path and self.esdf is not None and self.checker.is_state_safe(
+                *goal, self.esdf, min_inter_arm_m=self.min_inter_arm_m
+            )[0]:
+                # Joint-space interpolation to a low pregrasp near a tabletop
+                # obstacle can dip into the ESDF right before arrival. Route
+                # via an elevated hover on the same continuous IK branch.
+                for dz in (0.12, 0.18):
+                    mid = list(start)
+                    ok_mid = True
+                    for i, (_, q, cand) in zip(poses, choices):
+                        qh, _, _, ok = self.chains[i].inverse_kinematics(
+                            Transform(cand.p + dz * _UP, cand.R), q,
+                            tcp_local=self.local[i], pos_tol=1e-6, rot_tol=1e-5,
+                            damping=0.003, max_iters=60, restarts=0,
+                        )
+                        if not ok:
+                            ok_mid = False
+                            break
+                        mid[i] = qh
+                    if not ok_mid:
+                        continue
+                    leg1 = self.checker.plan_coupled_transit(
+                        *start, *mid, esdf=self.esdf, min_inter_arm_m=self.min_inter_arm_m,
+                        max_step_rad=self.owner.max_step_rad, control_hz=self.obs.control_hz,
+                        allow_retract=True,
+                    )
+                    if not leg1:
+                        continue
+                    leg2 = self.checker.plan_coupled_transit(
+                        *mid, *goal, esdf=self.esdf, min_inter_arm_m=self.min_inter_arm_m,
+                        max_step_rad=self.owner.max_step_rad, control_hz=self.obs.control_hz,
+                        allow_retract=True,
+                    )
+                    if leg2:
+                        path = leg1 + leg2[1:]
+                        break
             if path:
                 for pair in path[1:]:
                     self.tick({i: pair[i] for i in poses})
@@ -606,9 +642,9 @@ class _Episode:
         """Select lowest height, pickup/place wrist pitches, and verified IK branch."""
         jaw = np.cross(axis, _UP)
         shift_xy = np.r_[np.asarray(target) - center[:2], 0.]
-        heights = (0.175,) if self.esdf is None else (0.195, 0.205, 0.215)
-        pick_tilts = (0.0,) if self.esdf is None else (0.0, 0.05, 0.15, 0.30, 0.45, 0.52, 0.58)
-        place_tilts = (0.0,) if self.esdf is None else (0.0, -0.06, -0.12, -0.30, -0.45, -0.52, -0.58)
+        heights = (0.175,) if self.esdf is None else (0.195, 0.205, 0.215, 0.225)
+        pick_tilts = (0.0,) if self.esdf is None else (0.0, 0.05, 0.15, 0.30, 0.40, 0.45, 0.52, 0.58)
+        place_tilts = (0.0,) if self.esdf is None else (0.0, -0.06, -0.12, -0.30, -0.40, -0.45, -0.52, -0.58)
         carry_checker = self.owner.checker.at_widths(width, width)
         open_w = min(self.morphs[0].hand.max_aperture_m, width + 0.025)
         open_checker = self.owner.checker.at_widths(open_w, open_w)
@@ -617,40 +653,41 @@ class _Episode:
         )
         half_h = max(0.01, float(center[2] - self.table))
         best = (0.0, 0.0, self.table + 0.175 - center[2], None)
-        for carry_z in heights:
-            rise = self.table + carry_z - center[2]
-            shift_up = rise * _UP
-            for tilt in pick_tilts:
-                approach = normalize(_DOWN + tilt * _X)
-                R = _frame(approach, jaw)
-                qs = {}
-                ok_init = True
-                for i, p in points.items():
-                    ch = self.chains[i]
-                    q_mid = 0.5 * (ch.lower + ch.upper)
-                    cands = []
-                    for sq in (q_mid, self.cmd[self.arms[i]]):
-                        q, _, _, solved = ch.inverse_kinematics(
-                            Transform(p, R), sq, tcp_local=self.local[i],
-                            pos_tol=1e-7, rot_tol=1e-6, damping=0.003, max_iters=60, restarts=0,
-                        )
-                        if solved:
-                            cands.append((_joint_margin(ch, q), q))
-                    if not cands:
-                        ok_init = False
-                        break
-                    qs[i] = max(cands, key=lambda x: x[0])[1]
-                if not ok_init:
-                    continue
-                q_cur = list(self.owner.arm_positions(self.cmd))
-                for i, q in qs.items():
-                    q_cur[i] = q
-                if not open_checker.is_state_safe(q_cur[0], q_cur[1], self.esdf,
-                                                  min_inter_arm_m=self.min_inter_arm_m)[0]:
-                    continue
-                if not carry_checker.is_state_safe(q_cur[0], q_cur[1], self.esdf,
-                                                   min_inter_arm_m=self.min_inter_arm_m)[0]:
-                    continue
+        for tilt in pick_tilts:
+            approach = normalize(_DOWN + tilt * _X)
+            R = _frame(approach, jaw)
+            qs = {}
+            ok_init = True
+            for i, p in points.items():
+                ch = self.chains[i]
+                q_mid = 0.5 * (ch.lower + ch.upper)
+                cands = []
+                for sq in (q_mid, self.cmd[self.arms[i]]):
+                    q, _, _, solved = ch.inverse_kinematics(
+                        Transform(p, R), sq, tcp_local=self.local[i],
+                        pos_tol=1e-7, rot_tol=1e-6, damping=0.003, max_iters=60, restarts=0,
+                    )
+                    if solved:
+                        cands.append((_joint_margin(ch, q), q))
+                if not cands:
+                    ok_init = False
+                    break
+                qs[i] = max(cands, key=lambda x: x[0])[1]
+            if not ok_init:
+                continue
+            q_init = list(self.owner.arm_positions(self.cmd))
+            for i, q in qs.items():
+                q_init[i] = q
+            if not open_checker.is_state_safe(q_init[0], q_init[1], self.esdf,
+                                              min_inter_arm_m=self.min_inter_arm_m)[0]:
+                continue
+            if not carry_checker.is_state_safe(q_init[0], q_init[1], self.esdf,
+                                               min_inter_arm_m=self.min_inter_arm_m)[0]:
+                continue
+            for carry_z in heights:
+                rise = self.table + carry_z - center[2]
+                shift_up = rise * _UP
+                q_cur = [q.copy() for q in q_init]
                 base_p = {i: p.copy() for i, p in points.items()}
                 ok = True
                 for dp, samples in ((shift_up, 8), (shift_xy, 16)):
@@ -771,8 +808,13 @@ class _Episode:
             # above the divider, preserving each wrist's chosen jaw symmetry.
             a0 = np.arctan(pick_tilt)
             a1 = np.arctan(lower_tilt)
-            rot_y = rodrigues(axis, a0 - a1)
-            self.line({i: Transform(self.pose(i).p, rot_y @ self.pose(i).R) for i in points}, spacing=0.006)
+            delta_a = a0 - a1
+            # Break large (> 25 deg) bar re-pitches into gentler sub-arcs with
+            # brief settles so compliant pads track together without twisting the bar.
+            n_arcs = max(1, ceil(abs(delta_a) / 0.35))
+            for k in range(1, n_arcs + 1):
+                rot_y = rodrigues(axis, delta_a / n_arcs)
+                self.line({i: Transform(self.pose(i).p, rot_y @ self.pose(i).R) for i in points}, spacing=0.006)
         self.event("lower_start")
         half_h = max(0.01, float(center[2] - self.table))
         touchdown_margin = _carry_touchdown_margin(lower_tilt, half_h, dual, self.esdf is not None)
@@ -878,7 +920,7 @@ class _Episode:
         if axis[2] < -float(np.cos(np.deg2rad(8.0))):
             axis = _DOWN.copy()
         rim_x, rim_y = _rim_axes(_square_axis(socket.points), axis)
-        jaw = _square_axis(peg.points)
+        jaw = _square_axis(peg.points, trim=0.05 if len(peg.points) >= 250 else 0.01)
         center, size = _box(peg, self.table, jaw)
         self.trace.metrics["socket_entry_m"] = entry.tolist()
         if self.trace.enable_bimanual:
@@ -917,6 +959,7 @@ class _Episode:
         servo = CompliantMatingController(self.chains[1], self.morphs[1], self.owner.max_step_rad)
         result = servo.execute(
             _RightPort(self), touch, insert_axis=axis, target_depth_m=0.032,
+            search_radius_m=0.012 if abs(axis[2]) >= 0.5 else 0.015,
             enable_spiral_search=True, enable_compliance=True, release_after=True,
             max_wedge_recoveries=5,
             max_steps=max(0, self.max_steps - self.trace.steps),

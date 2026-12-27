@@ -171,7 +171,7 @@ def _run_native(engine, row, goal_xyz, max_steps):
             tool_query="red",
             object_query="blue",
             goal_source="observed_lane_to_reach_line",
-            hook_max_x_m=0.15,
+            hook_max_x_m=0.24,
             max_step_rad=0.48,
             max_strokes=3,
             stroke_m=0.30,

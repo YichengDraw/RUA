@@ -640,9 +640,24 @@ def _stroke_obstacles(
             (points[:, 2] > scene.table_z_m + 0.055) & (distance <= 0.35)
         )
     elif mode == "poke":
-        # Solid square pegs have corners outside a circular shaft capsule.
-        # Account for those corners and the pads at the *current* grasp.
+        # Solid square pegs have corners outside a circular shaft capsule, and
+        # cantilevered shafts can droop linearly with distance from the TCP.
+        # Account for corners, cantilever droop, and the pads at the *current* grasp.
         held = distance <= math.sqrt(2) * radius + 0.006
+        xy_dist = _segment_distances(
+            np.c_[points[:, :2], np.zeros(len(points))],
+            np.r_[tcp.p[:2], 0.0],
+            np.r_[elbow[:2], 0.0],
+        )
+        lever = np.linalg.norm(points[:, :2] - tcp.p[:2], axis=1)
+        max_droop = 0.45 * lever + math.sqrt(2) * radius + 0.012
+        seg_high = max(tcp.p[2], elbow[2])
+        held |= (
+            (xy_dist <= math.sqrt(2) * radius + 0.015)
+            & (lever > 0.03)
+            & (points[:, 2] <= seg_high + radius + 0.012)
+            & (points[:, 2] >= np.maximum(scene.table_z_m + 0.018, tcp.p[2] - max_droop))
+        )
         jaw = tcp.inv().apply(points)
         held |= ((np.abs(jaw[:, 0]) <= radius + 0.012)
                  & (np.abs(jaw[:, 1]) <= radius + 0.025)
@@ -786,14 +801,19 @@ def _stroke(
     flat_pull = hook_pull and _flat_hook(tool)
     if flat_pull:
         # Carry the blade well above the block throughout the outward transfer
-        # (clearing any gravity sag on a tendon-held hook) before descending.
-        out_hover = hover + (0.075 if not motion.fast else 0.0)
+        # (clearing gravity sag on cantilevered or tendon-held hooks) before descending.
+        out_hover = hover + (0.115 if motion.fast else 0.075)
         high = _at_z(current, max(out_hover, current.p[2]))
         above = _at_z(start, high.p[2])
-        yield from _line(current, high, 0.028)
-        yield from _line(high, above, 0.060)
+        v_step = 0.045 if motion.fast else 0.028
+        h_step = 0.080 if motion.fast else 0.060
+        yield from _line(current, high, v_step)
+        if motion.fast:
+            # Let a fast PD lift finish rising before moving out over the block.
+            yield high
+        yield from _line(high, above, h_step)
         yield above
-        yield from _line(above, start, 0.025)
+        yield from _line(above, start, v_step if motion.fast else 0.025)
     elif compact:
         # One drop and one lift setpoint. The joint planner still splits
         # either move if it would exceed the configured increment.

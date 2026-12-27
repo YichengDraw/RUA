@@ -763,3 +763,43 @@ def test_verify_socket_ignores_single_pixel_edge_outlier_while_catching_real_shi
     trace = f.run()
     assert trace.success, trace.reason
     assert trace.metrics["press_socket_shift_m"] < 0.002
+
+
+def test_approach_routes_preferred_branch_over_esdf_via_elevated_hover():
+    # A vertical divider at x = 0.40 extending up to z = 0.28 blocks the straight
+    # joint line from start (x = 0.30, z = 0.30) to pregrasp (x = 0.50, z = 0.16),
+    # while an elevated hover (+0.12 m -> z = 0.28, capsule z = 0.32..0.37) clears it.
+    f = _Encoders(CARRY)
+    ep = _Episode(f.coordinator, f.port, BimanualTrace("dual_carry", True), 500)
+    ys, zs = np.meshgrid(np.linspace(-0.45, 0.45, 31), np.linspace(0.02, 0.28, 14))
+    wall_pts = np.column_stack((np.full(ys.size, 0.40), ys.ravel(), zs.ravel()))
+    ep.esdf = ESDFBuilder.build(wall_pts, voxel_size=0.015)
+
+    pref_q0 = np.array([0.50, 0.0, 0.16, 0.0, 0.0, 0.0])
+    target = ep.chains[0].forward_kinematics(pref_q0, tcp_local=ep.local[0])[0]
+    # Direct linear transit from start [0.30, 0, 0.30] to [0.50, 0, 0.16] clips the divider.
+    assert not ep.checker.plan_coupled_transit(
+        ep.cmd[ep.arms[0]], ep.cmd[ep.arms[1]], pref_q0, ep.cmd[ep.arms[1]],
+        esdf=ep.esdf, min_inter_arm_m=ep.min_inter_arm_m,
+    )
+    chosen = ep.approach({0: target}, preferred_q={0: pref_q0})
+    assert 0 in chosen
+    np.testing.assert_allclose(ep.cmd[ep.arms[0]], pref_q0, atol=1e-5)
+    # Must have arched up over z >= 0.275 before descending to z = 0.16.
+    assert max(c[2] for c in f.commands) >= 0.275
+
+
+def test_square_axis_resists_dense_cloud_corner_outliers():
+    from rua.bimanual.coordinator import _square_axis
+
+    rot = rodrigues(Z, np.deg2rad(18.0))
+    xy = np.mgrid[-0.014:0.0141:0.0015, -0.014:0.0141:0.0015].reshape(2, -1).T
+    pts = np.c_[xy @ rot[:2, :2].T, np.full(len(xy), 0.05)]
+    # Add 3% flying-pixel outliers sticking diagonally off one corner.
+    rng = np.random.default_rng(7)
+    outliers = np.c_[rng.uniform(0.03, 0.06, size=(12, 2)), np.full(12, 0.05)]
+    axis = _square_axis(np.vstack((pts, outliers)), trim=0.05)
+    err_deg = np.degrees(np.arccos(min(1.0, max(
+        abs(axis[:2] @ rot[:2, 0]), abs(axis[:2] @ rot[:2, 1]),
+    ))))
+    assert err_deg <= 3.0

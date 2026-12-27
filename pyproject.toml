@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rua-pick-place"
-version = "1.1.0"
+version = "1.2.0"
 description = "Drop-in universal single- and dual-arm manipulation engine: zero-calibration grasp/place, online screw-axis articulation, compliant tight-clearance mating, non-prehensile pushing/uprighting/tool use, coordinated bimanual manipulation, closed-loop agentic replanning, open-vocab VFM grounding, 500 Hz recovery, and offline Studio receipt inspection"
 readme = "README.md"
 license = { text = "Apache-2.0" }

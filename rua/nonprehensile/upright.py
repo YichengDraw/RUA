@@ -311,12 +311,16 @@ class ExtrinsicUprightController(_Controller):
                 motion.step(*plan[-1])
             scene, after = motion.locate(perceiver, object_selector)
             seen_length, tilt = _axis_geometry(_merge_segments(scene, after))
-            if seen_length < 0.65 * length and motion.limit <= _FAST_LIMIT:
-                # The retreating jaw can still hide one colour in the first
-                # frame. Recheck an incomplete view with the pads held clear.
-                remaining = min(2, motion.limit - motion.steps)
-                if remaining:
-                    for _ in range(remaining):
+            if (seen_length < 0.65 * length or tilt > 0.10) and motion.limit <= _FAST_LIMIT:
+                # The retreating jaw can still hide one colour, or a freshly
+                # released peg can still be rocking upright; wait for remaining
+                # fast-horizon ticks so it settles cleanly.
+                wait_ticks = min(
+                    2 if seen_length < 0.65 * length else 5,
+                    motion.limit - motion.steps,
+                )
+                if wait_ticks > 0:
+                    for _ in range(wait_ticks):
                         motion.step(*plan[-1])
                     scene, after = motion.locate(perceiver, object_selector)
                     seen_length, tilt = _axis_geometry(_merge_segments(scene, after))

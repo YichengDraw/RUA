@@ -271,11 +271,33 @@ def _run_native(engine, row, goal_xyz, max_steps):
         peg = perceiver.resolve_query(replace(scene, objects=low), loose)
         others = tuple(o for o in scene.objects if o.object_id != peg.object_id)
         socket = perceiver.resolve_query(replace(scene, objects=others), fixture)
+        sock_pts = socket.points
+        if not side and len(scene.all_scene_points):
+            # Include detached upper rim returns co-located directly above the
+            # receptacle cluster (split by depth dropout across the slots).
+            pts = scene.all_scene_points
+            near_xy = (
+                (pts[:, 0] >= socket.bbox_min[0] - 0.025)
+                & (pts[:, 0] <= socket.bbox_max[0] + 0.025)
+                & (pts[:, 1] >= socket.bbox_min[1] - 0.025)
+                & (pts[:, 1] <= socket.bbox_max[1] + 0.025)
+                & (pts[:, 2] >= socket.bbox_min[2] - 0.010)
+            )
+            far_from_peg = (
+                (pts[:, 0] < peg.bbox_min[0] - 0.020)
+                | (pts[:, 0] > peg.bbox_max[0] + 0.020)
+                | (pts[:, 1] < peg.bbox_min[1] - 0.020)
+                | (pts[:, 1] > peg.bbox_max[1] + 0.020)
+                | (pts[:, 2] > peg.bbox_max[2] + 0.020)
+            )
+            merged = pts[near_xy & far_from_peg]
+            if len(merged) > len(sock_pts):
+                sock_pts = merged
         # Only the nominal approach direction is task-defined. The fitted
         # normal and the off-centre opening come from this reset's point cloud.
         hint = np.array([0., 1., 0.] if side else [1., 0., 0.])
         entry, axis = estimate_socket_entry_from_cloud(
-            socket.points, insert_axis_hint=hint, paired_slots=not side,
+            sock_pts, insert_axis_hint=hint, paired_slots=not side,
         )
     except (LookupError, ValueError, np.linalg.LinAlgError) as exc:
         row.update(reason=f"localization failed: {exc}", controller_completed=False,

@@ -984,3 +984,34 @@ trace_surface("pad")"""
     replacement, = result["events"]
     assert replacement["local"] and replacement["event"]["step"] + 2 == result["steps"]
     np.testing.assert_array_equal(stage.actions[-2:], [stops[0], stops[0]])
+
+
+def test_mate_rejects_gradual_aperture_collapse_below_70_percent():
+    stage = Stage()
+    hand = replace(stage.morphology.hand, min_aperture_m=0.00003)
+    stage.morphology = replace(stage.morphology, hand=hand, metadata={"tendon_driven": True})
+    stage.q[-1] = 0.028
+    peg = box("peg", PEG, [0.028, 0.028, 0.080], "red")
+    rim = socket()
+    runtime = engine_for(stage, snapshot(peg, rim)).runtime
+    runtime.ctx.scene = snapshot(peg, rim)
+    rot = np.diag([1.0, -1.0, -1.0])
+    runtime.ctx.active_grasp = GraspCandidate(
+        Transform(PEG, rot), Transform(PEG + 0.08 * Z, rot), 0.05, 0.014,
+        1.0, 1.0, 1.0, 1.0, "top_pinch", object_id=peg.object_id,
+    )
+    policy = manipulation_registry(runtime).bind("mate", stage, {"release": 1})
+    collapsing = 0.028
+    with pytest.raises(RuntimeError, match="slip"):
+        for _ in range(120):
+            obs = stage.observe()
+            out = policy.step(obs, {"symbols": {"socket_id": "socket"}})
+            stage.step(out.action)
+            if runtime.ctx.phase == "touchdown":
+                # Gradually narrow gap 2 mm/tick: must trigger slip at < 70%
+                # (19.6 mm) rather than silently walking held_gap down to 4 mm.
+                collapsing = max(0.012, collapsing - 0.002)
+            stage.q[-1] = collapsing
+            if out.done:
+                break
+    assert collapsing >= 0.015  # Caught well before reaching empty 4 mm pads.

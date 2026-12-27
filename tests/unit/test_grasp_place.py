@@ -601,3 +601,31 @@ def test_partial_view_uses_a_local_point_filter(monkeypatch):
     for partial in (False, True, False):
         engine.perceive(build_esdf=False, partial_view=partial)
     assert filters == [(12, .004), (6, .002), (12, .004)]
+
+
+def test_scene_perceiver_low_res_empty_fallback_recovers_small_cube():
+    from rua.hal.contract import CameraFrame
+    from rua.perception import ScenePerceiver
+
+    # Synthetic 128x128 overhead depth frame: flat table at z=0.0 plus a 3x3
+    # (9-pixel) 4 cm cube patch that falls below the default 12-point threshold.
+    h, w = 128, 128
+    depth = np.full((h, w), 0.70, dtype=np.float32)
+    rgb = np.full((h, w, 3), 180, dtype=np.uint8)
+    depth[62:65, 62:65] = 0.66  # 9 pixels, 40 mm above table
+    rgb[62:65, 62:65] = [30, 60, 220]
+    K = np.array([[110.0, 0.0, 64.0], [0.0, 110.0, 64.0], [0.0, 0.0, 1.0]])
+    # Camera at (0, 0, 0.70) looking straight down (-Z): camera +Z = world -Z.
+    ext = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, -1.0, 0.70],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    frame = CameraFrame("base_camera", rgb, depth, K, ext)
+    obs = RobotObservation(0, np.zeros(8), np.zeros(8), cameras=(frame,))
+    perceiver = ScenePerceiver(min_object_points=12)
+    snap = perceiver.perceive(obs, voxel_size=0.002)
+    assert perceiver.min_object_points == 12
+    assert len(snap.objects) == 1
+    assert snap.objects[0].color_name == "blue"

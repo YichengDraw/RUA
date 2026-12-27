@@ -493,8 +493,28 @@ def estimate_socket_entry_from_cloud(
     frame = np.column_stack((u, v))
     depth = (points - origin) @ n
     uv = (points - origin) @ frame
+    side_facing = abs(n[2]) < np.linalg.norm(n[:2])
+    rim_uv = uv[abs(depth) < 0.002]
+    if side_facing and len(rim_uv) < 40:
+        # Noisy side-facing depth clouds can lose most of the face at +/-2 mm.
+        wider = uv[abs(depth) < 0.005]
+        if len(wider) > len(rim_uv):
+            rim_uv = wider
     center = _cavity_center(
-        uv[abs(depth) < 0.002], uv[depth > 0.0025], paired_slots=paired_slots,
-        side_facing=abs(n[2]) < np.linalg.norm(n[:2]),
+        rim_uv, uv[depth > 0.0025], paired_slots=paired_slots,
+        side_facing=side_facing,
     )
+    if paired_slots and side_facing:
+        # Oblique views can lose upper front-face returns while still seeing
+        # the top bezel just behind the face. If _cavity_center fell back to
+        # the rim midpoint, restore the vertical midpoint from the front 25 mm.
+        front = uv[(depth >= -0.005) & (depth <= 0.025)]
+        rim_mid = 0.5 * (rim_uv.min(axis=0) + rim_uv.max(axis=0))
+        if len(front) > len(rim_uv) and np.allclose(center, rim_mid, atol=1e-6):
+            z_axis = int(np.argmax(np.abs(frame[2, :])))
+            f_min, f_max = float(front[:, z_axis].min()), float(front[:, z_axis].max())
+            r_min, r_max = float(rim_uv[:, z_axis].min()), float(rim_uv[:, z_axis].max())
+            if (f_max - f_min) > (r_max - r_min) + 0.010 and (f_max - f_min) <= 0.14:
+                center = center.copy()
+                center[z_axis] = 0.5 * (f_min + f_max)
     return origin + frame @ center, n

@@ -1632,3 +1632,31 @@ def test_gauntlet_respects_native_and_caller_budgets(monkeypatch, task, limit):
             assert callable(cmd["hook_selector"])
         elif task == "PokeCube-v1":
             assert cmd["mode"] == "poke" and cmd["max_strokes"] == 2
+
+
+def test_fit_tabletop_recovers_tail_occluded_hook_via_secondary_axis():
+    # Tail is occluded so the remaining blade (+Y, 10.5 cm) is slightly wider
+    # than the visible stub (+X, 8.5 cm), making argmax(obb_extents) pick the blade first.
+    blade = _box([0.014, 0.105, 0.016], 0.004) + np.array([0.08, 0.045, TABLE + 0.008])
+    shaft = _box([0.085, 0.014, 0.016], 0.004) + np.array([0.04, 0.0, TABLE + 0.008])
+    fit = ToolFrameAdapter.fit_tabletop(np.vstack((shaft, blade)), table_z_m=TABLE)
+    assert fit is not None
+    assert np.linalg.norm(fit.blade) >= 0.04
+
+
+def test_poke_masks_cantilevered_droop_while_preserving_tail_obstacles():
+    from rua.nonprehensile.pushing import _Motion, _stroke_obstacles
+
+    tool = ToolFrameSpec("rod", Transform(0.18 * X, np.eye(3)), 0.02, X)
+    hal = _Arm(tool=tool)
+    motion = _Motion(PlanarPushingController(hal.robot), hal, 50, tool)
+    cube = _cloud(_box([0.04] * 3, 0.005) + np.array([0.55, 0.0, TABLE + 0.02]))
+    tcp_p = motion.tcp.p
+    # Forward tip point drooping 55 mm below the kinematic shaft at lever=15 cm.
+    drooped_tip = tcp_p + np.array([0.15, 0.005, -0.055])
+    # Real tabletop obstacle directly beneath the wrist/tail (lever=0).
+    under_tail = tcp_p + np.array([0.0, 0.0, -0.070])
+    scene = replace(_scene(cube), obstacle_points=np.vstack((drooped_tip, under_tail)))
+    kept = _stroke_obstacles(scene, cube, motion.tip, tool, 0.02, "poke")
+    assert len(kept) == 1
+    np.testing.assert_allclose(kept[0], under_tail)

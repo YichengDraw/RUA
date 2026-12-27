@@ -189,8 +189,14 @@ class ScenePerceiver:
             above = np.flatnonzero(heights > 2 * self.table_dist_thresh)
             ray = _tool_ray_mask(pts[above], wrist_pose.p, tool_axis_world)
             heights[above[ray]] = 0
+        low_res = bool(obs.cameras) and all(
+            frame.depth_m.size <= 160 * 160
+            for frame in obs.cameras
+            if frame.depth_m is not None
+        )
+        min_pts = self.min_object_points
         above_idx, labels = _foreground_clusters(
-            pts, cols_out, heights, self.table_dist_thresh, self.cluster_radius, self.min_object_points
+            pts, cols_out, heights, self.table_dist_thresh, self.cluster_radius, min_pts
         )
         above_pts = pts[above_idx]
         above_cols = cols_out[above_idx]
@@ -200,12 +206,33 @@ class ScenePerceiver:
             above_pts,
             above_cols,
             cluster_radius=self.cluster_radius,
-            min_points=self.min_object_points,
+            min_points=min_pts,
             max_objects=self.max_objects * 2,
             view_origins=above_origins,
             split_enclosures=True,
             cluster_labels=labels,
         )
+        if not raw_clusters and min_pts > 7 and low_res:
+            # Low-resolution (e.g. 128x128) depth sensors under dropout can return
+            # 7-11 valid points for a 4 cm tabletop block. Fall back only when
+            # standard clustering yields no foreground objects at all.
+            min_pts = 7
+            above_idx, labels = _foreground_clusters(
+                pts, cols_out, heights, self.table_dist_thresh, self.cluster_radius, min_pts
+            )
+            above_pts = pts[above_idx]
+            above_cols = cols_out[above_idx]
+            above_origins = origins_out[above_idx]
+            raw_clusters = segment_objects(
+                above_pts,
+                above_cols,
+                cluster_radius=self.cluster_radius,
+                min_points=min_pts,
+                max_objects=self.max_objects * 2,
+                view_origins=above_origins,
+                split_enclosures=True,
+                cluster_labels=labels,
+            )
 
         objects: list[PerceivedObject] = []
         obstacle_chunks: list[np.ndarray] = []

@@ -1229,10 +1229,14 @@ class _Mate(_TickMotion):
             if self.held_gap is None or gap is None:
                 continue
             change = gap - self.held_gap
+            min_held = max(
+                self.hand.min_aperture_m + .004,
+                0.70 * self.initial_gap if self.initial_gap is not None else 0.0,
+            )
             # Narrowing while still holding the shaft means the square peg rotated
-            # flat between the pads (stronger grip), NOT a drop; only collapse to
-            # empty pads (<= min_aperture + 4 mm) or excessive jaw spread is a slip.
-            if change < 0 and gap > self.hand.min_aperture_m + .004:
+            # flat between the pads (stronger grip), NOT a drop; only collapse below
+            # 70% of initial held gap or empty pads, or excessive jaw spread, is a slip.
+            if change < 0 and gap > min_held:
                 self.held_gap = gap
                 self.flex_ticks = 0
                 continue
@@ -1241,7 +1245,7 @@ class _Mate(_TickMotion):
             flex_thresh = .0045 if loaded_tendon else JAW_SPREAD_LIMIT_M
             self.flex_ticks = self.flex_ticks + 1 if change > flex_thresh else 0
             grace = 10 if loaded_tendon else (4 if self.tendon else 0)
-            if (gap <= self.hand.min_aperture_m + .004
+            if (gap <= min_held
                     or change > spread_limit or self.flex_ticks > grace):
                 self.result["gap_change_mm"] = 1000 * change
                 raise RuntimeError("slip")
@@ -1343,6 +1347,7 @@ class _Mate(_TickMotion):
         self.width = self.hand.min_aperture_m if self.tendon else grasp.close_width_m
         self.result["close_width_m"] = self.width
         self.held_gap = None
+        self.initial_gap = None
         self.flex_ticks = 0
         target = 0.001 * p["depth_mm"]
         step = 0.006 * self.speed
@@ -1379,6 +1384,7 @@ class _Mate(_TickMotion):
 
         # Measure after the spring has loaded, independently of the setpoint.
         self.held_gap = self._gap()
+        self.initial_gap = self.held_gap
         if self.held_gap is not None and self.held_gap <= self.hand.min_aperture_m + .002:
             raise RuntimeError("slip")
         self.ctx.phase = "touchdown"
@@ -1408,23 +1414,39 @@ class _Mate(_TickMotion):
                 raise RuntimeError("blocked_at_entry")
             self.ctx.phase = "spiral"
             preload = self.origin + min(0.004, target) * self.n
-            hover = self.origin - 0.0015 * self.n
+            lift = 0.0018 if self.tendon else 0.0015
+            hover = self.origin - lift * self.n
             search_r = p["search_radius_mm"] * 0.001
             if upright and self.result.get("rim_reused"):
                 # With an unoccluded rim centre, keep spiral probes inside the
                 # socket lip so the peg never walks off the outer edge.
-                search_r = min(search_r, 0.0085)
+                search_r = min(search_r, 0.010)
             search = SpiralSearchPolicy(search_r, p["pitch_mm"] * 0.001)
+            prev_offset = np.zeros(2)
             for idx, point in enumerate(search):
                 self.result["spiral_points"] += 1
                 offset = np.array(point)
                 if idx > 0:
-                    # Lift 1.5 mm off the rim before lateral shift so the peg never tips.
+                    # Lift straight off the rim before shifting laterally so the
+                    # held peg never drags, snags, or pivots across the socket face.
+                    if self.tendon or self.depth > 0.0002:
+                        yield from self.advance(hover + self.plane @ prev_offset)
                     yield from self.advance(hover + self.plane @ offset)
+                if self.tendon:
+                    # Probe lightly first on compliant tendon jaws; only push to
+                    # full preload once the peg starts dropping into the bore.
+                    light = self.origin + self.plane @ offset + 0.0012 * self.n
+                    yield from self.advance(light)
+                    if self.depth < 0.0 and self.observed > 0.00025:
+                        yield from self.advance(light)
+                    if self.depth <= 0.00035:
+                        prev_offset = offset
+                        continue
                 goal = preload + self.plane @ offset
                 yield from self.advance(goal, guarded=True)
                 while not self.engaged() and self.observed > 0.0002:
                     yield from self.advance(goal)
+                prev_offset = offset
                 if self.engaged():
                     break
             else:
@@ -1432,8 +1454,8 @@ class _Mate(_TickMotion):
 
         self.ctx.phase = "seat"
         captured = self.origin + self.plane @ offset
-        # Include up to three 3 mm unloads in the axial travel budget.
-        for _ in range(math.ceil((target + 0.009) / (0.30 * step)) + 8):
+        # Include up to five 3 mm unloads in the axial travel budget.
+        for _ in range(math.ceil((target + 0.015) / (0.30 * step)) + 8):
             if self.depth >= target - 0.001:
                 break
             if p["compliance"]:
@@ -1449,7 +1471,7 @@ class _Mate(_TickMotion):
                 self.observed, self.demand, float(np.linalg.norm(self.error)), self.effort,
             ):
                 continue
-            if not p["compliance"] or self.result["wedge_recoveries"] >= 3:
+            if not p["compliance"] or self.result["wedge_recoveries"] >= 5:
                 raise RuntimeError("wedged")
             # Center on the observed shaft and back out 3 mm before retrying.
             self.ctx.phase = "backoff"

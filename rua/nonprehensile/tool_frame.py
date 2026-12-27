@@ -71,44 +71,57 @@ class ToolFrameAdapter:
         bases = np.stack((axes, np.column_stack((-axes[:, 1], axes[:, 0]))), axis=2)
         lo, hi = np.percentile(xy @ bases, [0.5, 99.5], axis=1)
         i = int(np.argmin(np.prod(hi - lo, axis=1)))
-        axis = bases[i, :, np.argmax(hi[i] - lo[i])]
-        side = np.array([-axis[1], axis[0]])
-        along, across = xy @ axis, xy @ side
-        a, b = np.percentile(along, [0.5, 99.5])
-        span = b - a
-        if span < 1e-6:
-            return None
-        ends = (across[along <= a + 0.32 * span], across[along >= b - 0.32 * span])
-        if min(map(len, ends)) < 3:
-            return None
-        if np.ptp(np.percentile(ends[0], [2, 98])) > np.ptp(np.percentile(ends[1], [2, 98])):
-            axis, along, a, b = -axis, -along, -b, -a
-        body = along < a + 0.60 * span
-        left, right = np.percentile(across[body], [1, 99])
-        radius = 0.5 * (right - left)
         bottom, top = np.percentile(points[:, 2], [1, 99])
-        if radius < 0.001 or span < 5 * radius or top - bottom > 3 * radius + 0.004:
-            return None
-        # A partial side view biases the mean surface height above the axis.
-        z = top - radius if table_z_m is None else 0.5 * (table_z_m + top)
-        middle = 0.5 * (left + right)
-        lateral = across - middle
-        distal = along >= b - 0.35 * span
-        extremes = np.percentile(lateral[distal], [1, 99])
-        reach = extremes[np.argmax(np.abs(extremes))]
-        blade = distal & (np.sign(reach) * lateral > radius + max(0.004, 0.25 * radius))
-        if blade.sum() >= 3:
-            # Midpoint of both faces is stable under unequal sampling along
-            # the blade. Its signed lateral extent determines the inner corner.
-            b = float(np.mean(np.percentile(along[blade], [1, 99])))
-        else:
-            reach = 0.0
-        return _TabletopTool(
-            np.r_[a * axis + middle * side, z],
-            np.r_[b * axis + middle * side, z],
-            np.r_[reach * side, 0.0],
-            float(radius),
-        )
+        # Try the longer OBB edge first, then the orthogonal edge (which handles
+        # partial tail occlusion where the visible shaft is slightly shorter than
+        # the transverse blade).
+        ext = hi[i] - lo[i]
+        order = (int(np.argmax(ext)), int(np.argmin(ext)))
+        for idx in order:
+            axis = bases[i, :, idx]
+            side = np.array([-axis[1], axis[0]])
+            along, across = xy @ axis, xy @ side
+            a, b = np.percentile(along, [0.5, 99.5])
+            span = b - a
+            if span < 1e-6:
+                continue
+            ends = (across[along <= a + 0.32 * span], across[along >= b - 0.32 * span])
+            if min(map(len, ends)) < 3:
+                continue
+            if np.ptp(np.percentile(ends[0], [2, 98])) > np.ptp(np.percentile(ends[1], [2, 98])):
+                axis, along, a, b = -axis, -along, -b, -a
+            body = along < a + 0.60 * span
+            if body.sum() < 3:
+                continue
+            left, right = np.percentile(across[body], [1, 99])
+            radius = 0.5 * (right - left)
+            if radius < 0.001 or top - bottom > 3 * radius + 0.004:
+                continue
+            # A partial side view biases the mean surface height above the axis.
+            z = top - radius if table_z_m is None else 0.5 * (table_z_m + top)
+            middle = 0.5 * (left + right)
+            lateral = across - middle
+            distal = along >= b - 0.35 * span
+            extremes = np.percentile(lateral[distal], [1, 99])
+            reach = extremes[np.argmax(np.abs(extremes))]
+            blade = distal & (np.sign(reach) * lateral > radius + max(0.004, 0.25 * radius))
+            has_blade = blade.sum() >= 3
+            min_aspect = 4.0 if has_blade else 5.0
+            if span < min_aspect * radius:
+                continue
+            if has_blade:
+                # Midpoint of both faces is stable under unequal sampling along
+                # the blade. Its signed lateral extent determines the inner corner.
+                b = float(np.mean(np.percentile(along[blade], [1, 99])))
+            else:
+                reach = 0.0
+            return _TabletopTool(
+                np.r_[a * axis + middle * side, z],
+                np.r_[b * axis + middle * side, z],
+                np.r_[reach * side, 0.0],
+                float(radius),
+            )
+        return None
 
     @staticmethod
     def estimate_from_object(

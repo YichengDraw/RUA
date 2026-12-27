@@ -1105,3 +1105,51 @@ def test_slow_opening_multilink_jaw_completes_release_and_vertical_rim_snaps_sma
     pts = np.column_stack((xy, z))
     _, axis = estimate_socket_entry_from_cloud(pts, insert_axis_hint=np.array([0.0, 0.0, -1.0]))
     np.testing.assert_array_equal(axis, [0.0, 0.0, -1.0])
+
+
+def test_counterbore_spiral_resumption_finds_offset_inner_bore():
+    class SteppedCounterboreHAL(MockHAL):
+        """Wide 5 mm deep mouth centered at (0, 0), inner bore offset to (+5 mm, 0)."""
+
+        def __init__(self):
+            super().__init__(dx=0.0, dy=0.0, floor=0.038, effort=False)
+            self.inner_hole = self.surface[:2] + np.array([0.005, 0.0])
+
+        def step(self, action, *, mode="joint_pos"):
+            cmd = action.copy()
+            xy = cmd[self.arm[:2]]
+            z = cmd[self.arm[2]]
+            in_mouth = np.linalg.norm(xy - self.surface[:2]) <= 0.012
+            in_bore = np.linalg.norm(xy - self.inner_hole) <= 0.0018
+            if not in_mouth:
+                cmd[self.arm[2]] = max(z, self.surface[2])
+            elif not in_bore:
+                # Drops 5 mm into the wide counterbore mouth, then hits flat ledge.
+                cmd[self.arm[2]] = max(z, self.surface[2] - 0.005)
+            else:
+                cmd[self.arm[2]] = max(z, self.surface[2] - self.floor)
+            self.commands.append(action.copy())
+            self.q = cmd.copy()
+            self.history.append(self.q.copy())
+            return self.observe()
+
+    hal = SteppedCounterboreHAL()
+    trace = hal.execute(search_radius_m=0.010, max_wedge_recoveries=5, max_steps=320)
+    assert trace.success, trace.reason
+    assert trace.insertion_depth_m == pytest.approx(0.032, abs=0.0005)
+    assert trace.spiral_points_searched > 5
+
+
+def test_side_entry_restores_vertical_midpoint_from_front_bezel_slab():
+    # Front face at x = 0.06 is obliquely clipped above z = 0.128, while top
+    # bezel returns 12 mm behind the front face span z in [0.145, 0.153].
+    y, z = np.meshgrid(np.linspace(-0.045, 0.045, 25), np.linspace(0.053, 0.128, 25))
+    front = np.column_stack((np.full(y.size, 0.060), y.ravel(), z.ravel()))
+    ty, tz = np.meshgrid(np.linspace(-0.025, 0.025, 8), np.linspace(0.145, 0.153, 4))
+    bezel = np.column_stack((np.full(ty.size, 0.072), ty.ravel(), tz.ravel()))
+    pts = np.vstack((front, bezel))
+    entry, axis = estimate_socket_entry_from_cloud(
+        pts, insert_axis_hint=np.array([1.0, 0.0, 0.0]), paired_slots=True,
+    )
+    assert axis[0] > 0.99
+    assert entry[2] == pytest.approx(0.5 * (0.053 + 0.153), abs=0.002)

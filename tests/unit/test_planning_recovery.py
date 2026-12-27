@@ -1073,6 +1073,23 @@ def test_industrial_arm_gravity_and_moving_obstruction():
     assert monitor.update(spike, phase="carry").detail["cause"] == "effort_spike"
 
 
+def test_heavy_arm_adaptive_effort_threshold_ignores_nominal_carry_and_catches_collision():
+    cfg = MonitorConfig(arm_dof=7, effort_spike_threshold=100., stall_debounce_ticks=3)
+    monitor = DisturbanceMonitor(cfg)
+    q = np.zeros(7)
+    # Heavy 7-DoF arm records ~95 Nm gravity torque (> 0.78 * 100) during free approach.
+    for _ in range(10):
+        obs = _make_obs(q, dq=np.full(7, 0.05), effort=np.r_[95.0, np.zeros(6)])
+        assert monitor.update(obs, phase="approach", last_action=q + 0.01) is None
+    # Dynamic carry acceleration up to 180 Nm (< 2.2 * 95 = 209 Nm) does not false-alarm.
+    accel = _make_obs(q, dq=np.full(7, 1.2), effort=np.r_[180.0, np.zeros(6)])
+    assert monitor.update(accel, phase="carry", last_action=q + 0.04) is None
+    # Genuine impact (> 209 Nm) still fires effort_spike immediately.
+    impact = _make_obs(q, dq=np.zeros(7), effort=np.r_[220.0, np.zeros(6)])
+    event = monitor.update(impact, phase="carry", last_action=q + 0.04)
+    assert event is not None and event.kind == "obstruction" and event.detail["cause"] == "effort_spike"
+
+
 def test_wiring_alarm_and_nonblocking_reidentification():
     from rua.calibration import OnlineWiringWatcher
 

@@ -1,6 +1,6 @@
 """RUA. Drop-in universal single- and dual-arm manipulation engine with bounded agent programs."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AgenticSession",

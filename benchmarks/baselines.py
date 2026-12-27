@@ -399,8 +399,14 @@ class InstrumentedEngine(UniversalGraspPlaceEngine):
         channels = self.morphology.metadata.get("hand_channels")
         if not channels or grip_width_m is None:
             return super()._pack_action(obs, arm_q, grip_width_m)
-        action = super()._pack_action(obs, arm_q, None)
         hand = self.morphology.hand
+        if not self.morphology.metadata["tendon_driven"] and (
+            hand.kind == "hinge_jaw"
+            or (self.morphology.metadata.get("hand_q_samples") is not None
+                and len(hand.open_ctrl) != len(hand.hand_joint_indices))
+        ):
+            return super()._pack_action(obs, arm_q, grip_width_m)
+        action = super()._pack_action(obs, arm_q, None)
         if self.morphology.metadata["tendon_driven"]:
             # HAL accepts joint positions. A raw tendon control (often 0..255)
             # would saturate every joint in the linkage.

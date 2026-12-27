@@ -120,6 +120,18 @@ def test_short_noisy_slider_does_not_need_a_circle():
         assert sum(ScrewAxisIdentifier.fit(p).joint_type == "prismatic" for p in traces) >= 30
 
 
+def test_shallow_arm_sag_along_straight_drawer_stays_prismatic():
+    rng = np.random.default_rng(11)
+    # 10 cm straight pull with 0.8 mm vertical droop and < 2 deg wrist jitter.
+    s = np.linspace(0.0, 0.10, 28)
+    sag = -0.0022 * (s / 0.10) ** 2
+    pts = np.column_stack((-s, 0.15 * s, sag)) + rng.normal(0, 0.0003, (len(s), 3))
+    poses = [Transform(pt, rodrigues(Y, 0.015 * float(t / 0.10))) for pt, t in zip(pts, s)]
+    est = ScrewAxisIdentifier.fit(poses)
+    assert est.joint_type == "prismatic"
+    assert _angle_deg(est.axis, normalize(np.array([-1.0, 0.15, 0.0]))) < 2.0
+
+
 def _robot():
     joints = tuple(
         JointSpec(str(i), "prismatic" if i < 3 else "revolute", axis,

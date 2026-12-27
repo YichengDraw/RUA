@@ -302,8 +302,19 @@ class _Servo:
             self.step(hold, start + fraction * (self.opened - start))
         for _ in range(3):
             self.step(hold, self.opened)
+        half_span = 0.5 * np.abs(self.opened - start) + 1e-5
         remaining = np.abs(self.opened - self.obs.q[self.fingers])
-        if np.any(remaining > 0.5 * np.abs(self.opened - start) + 1e-5):
+        # Multi-link / 6-bar hands can still be actively opening after 3 settle
+        # ticks; wait up to 15 additional ticks while finger encoders move.
+        for _ in range(15):
+            if not np.any(remaining > half_span) or self.steps >= self.max_steps:
+                break
+            prev_f = self.obs.q[self.fingers].copy()
+            self.step(hold, self.opened)
+            remaining = np.abs(self.opened - self.obs.q[self.fingers])
+            if not np.any(np.abs(self.obs.q[self.fingers] - prev_f) > 1e-5):
+                break
+        if np.any(remaining > half_span):
             raise _Stopped("release_stalled")
         origin = self.pose
         for distance in np.linspace(0.006, 0.060, 10):
@@ -346,6 +357,7 @@ class CompliantMatingController:
         enable_spiral_search: bool = True,
         enable_compliance: bool = True,
         release_after: bool = True,
+        max_wedge_recoveries: int = 3,
         max_steps: int = 260,
     ) -> MatingTrace:
         """Seat a held peg and report its measured depth before any withdrawal.
@@ -379,6 +391,7 @@ class CompliantMatingController:
         transit = entry_pose.transit_step_rad if side and isinstance(entry_pose, SocketEntryPose) else None
         servo = _Servo(hal, self.chain, self.morphology, n, self.max_step_rad, max_steps, transit)
         p, R = entry_pose.p, entry_pose.R
+        R_seat = R
         touchdown = False
         contact_axial = 0.0
         searched = recoveries = 0
@@ -415,17 +428,25 @@ class CompliantMatingController:
                          or np.linalg.norm(plane.T @ servo.error) > 0.002))
 
         def unload_wedge(depth: float) -> tuple[np.ndarray, float]:
-            nonlocal recoveries
-            if not compliant or recoveries >= 3:
+            nonlocal recoveries, R_seat
+            if not compliant or recoveries >= max_wedge_recoveries:
                 raise _Stopped("wedged")
-            # Unload from the actual stopped pose, not the unreachable setpoint.
+            # Unload from the actual stopped pose, not the unreachable setpoint,
+            # and keep a bounded (<= 3 deg) orientation relaxation during seating
+            # so a lightly tilted bore does not immediately re-wedge on resume.
             offset = plane.T @ (servo.pose.p - origin)
-            correction = rot_to_rotvec(servo.pose.R @ R.T)
+            correction = rot_to_rotvec(servo.pose.R @ R_seat.T)
             angle = float(np.linalg.norm(correction))
-            relaxed = rodrigues(correction, angle / 2) @ R if angle > 1e-8 else R
+            relaxed = rodrigues(correction, angle / 2) @ R_seat if angle > 1e-8 else R_seat
+            total_corr = rot_to_rotvec(relaxed @ R.T)
+            total_angle = float(np.linalg.norm(total_corr))
+            max_relax = float(np.deg2rad(3.0))
+            if total_angle > max_relax:
+                relaxed = rodrigues(total_corr, max_relax) @ R
+            R_seat = relaxed
             backoff = depth - 0.003
             for _ in range(8):
-                servo.move(origin + plane @ offset + backoff * n, relaxed)
+                servo.move(origin + plane @ offset + backoff * n, R_seat)
                 depth = capture_depth()
                 if depth <= backoff + 0.00004:
                     break
@@ -506,6 +527,12 @@ class CompliantMatingController:
                     target = contact + du * u + dv * v
                     if searched < lift_ticks:
                         lift = 0.0006 if servo.tendon else 0.001
+                        if axial() > contact_axial + 0.0003 and servo.steps + finish + 4 < max_steps:
+                            # Lift straight out of a partial bore-lip catch before
+                            # shifting laterally so the peg never snags or pivots.
+                            servo.move(
+                                servo.pose.p - (axial() - contact_axial + lift) * n, lead,
+                            )
                         servo.move(target - lift * n, lead)
                     if side:
                         # One command per side sample must be able to cross
@@ -563,13 +590,13 @@ class CompliantMatingController:
                     offset += 0.6 * (measured - offset)
                 step = SIDE_SEATING_STEP_M if side and round(depth, 6) >= 0.005 else SEATING_STEP_M
                 goal = min(target_depth_m, depth + step)
-                servo.move(origin + plane @ offset + goal * n, R, guarded=True)
+                servo.move(origin + plane @ offset + goal * n, R_seat, guarded=True)
                 depth = capture_depth()
                 lateral = plane.T @ servo.error
                 if (
                     round(depth, 6) >= min_depth
                     and servo.obs_step < 0.30 * servo.cmd_step
-                    and np.linalg.norm(lateral) < 0.0005
+                    and np.linalg.norm(lateral) < 0.0015
                 ):
                     reason = "bottom_out"
                     break

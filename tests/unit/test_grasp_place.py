@@ -250,6 +250,35 @@ def test_close_uses_rotated_object_span_and_holds_after_ramp(
         assert engine._empty_grasp(_packet(target, 0), active)
 
 
+def test_deadband_linkage_closes_fully_and_ramps_open_on_place(monkeypatch):
+    obj, grasp, _, hand = _tabletop()
+    hand = replace(
+        hand, kind="hinge_jaw", max_aperture_m=.128, min_aperture_m=0.,
+        hand_joint_indices=tuple(range(6, 12)), hand_actuator_indices=(6, 7),
+        open_ctrl=np.zeros(2), closed_ctrl=np.array([.7, -.7]),
+        aperture_samples_m=np.array([0., 0., 0., 0., 0., .022, .056, .092, .128]),
+    )
+    closed = np.array([.7, -.47, .13, -.7, -.47, .13])
+    samples = np.array([closed * (1 - k / 8) for k in range(9)])
+    engine = _engine(hand, hand_q_samples=samples)
+    assert engine._deadband_linkage
+    cmds = []
+
+    def feedback(obs, q, *, grip_width_m, phase="approach", **kw):
+        cmds.append((phase, float(grip_width_m)))
+        return _packet(.052 if phase == "approach" else float(grip_width_m), 6), None
+
+    monkeypatch.setattr(engine, "step_hal", feedback)
+    obs, active = engine._close_grasp(_packet(.115, 6), grasp, obj)
+    assert active.close_width_m == pytest.approx(0.0)
+    cmds.clear()
+    engine._hold_grip(_packet(.052, 6), hand.max_aperture_m, ticks=10, phase="place")
+    place_cmds = [w for ph, w in cmds if ph == "place"]
+    # Must ramp smoothly from 0.0 -> 0.128 instead of jumping in 1 tick.
+    assert len(place_cmds) >= 5 and place_cmds[0] < 0.04 and place_cmds[-1] == pytest.approx(.128)
+    assert np.all(np.diff(place_cmds[:5]) > 0)
+
+
 def test_unconstrained_placement_finds_off_grid_yaw_and_checks_loaded_height(monkeypatch):
     obj, grasp, scene, hand = _tabletop()
     engine = _engine(hand)

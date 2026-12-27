@@ -787,6 +787,27 @@ class UniversalGraspPlaceEngine:
         previous = None
         stable = 0
         hand = self._tcp_hand
+        cur_w = (float(np.ravel(obs.gripper_width_m)[0])
+                 if obs.gripper_width_m is not None and np.size(obs.gripper_width_m) else None)
+        if self._deadband_linkage and phase == "place" and cur_w is not None and width_m > cur_w + 0.005:
+            # Dead-band 4-bar fingers sweep a wide arc; ramp smoothly from the
+            # active holding command so curved pads peel away instead of flicking objects.
+            start_w = min(cur_w, float(getattr(self, "_last_grip_cmd", cur_w)))
+            ramp_steps = 5
+            for gap in np.linspace(start_w, width_m, ramp_steps + 1)[1:]:
+                obs, _ = self.step_hal(obs, q, grip_width_m=float(gap), phase=phase, check_monitor=False)
+            self._last_grip_cmd = width_m
+            for _ in range(max(3, ticks - ramp_steps)):
+                obs, _ = self.step_hal(obs, q, grip_width_m=width_m, phase=phase, check_monitor=False)
+                if obs.gripper_width_m is not None and np.size(obs.gripper_width_m):
+                    width = float(np.ravel(obs.gripper_width_m)[0])
+                    if abs(width - width_m) < 0.002:
+                        break
+                    stable = stable + 1 if previous is not None and abs(width - previous) < 0.0005 else 0
+                    if stable >= 2 and width >= cur_w + 0.6 * (width_m - cur_w):
+                        break
+                    previous = width
+            return obs
         closing_linkage = self._pivoting_jaw and width_m <= hand.min_aperture_m
         opening = (phase == "approach" and obs.gripper_width_m is not None
                    and obs.gripper_width_m.size and obs.gripper_width_m[0] < width_m)
@@ -810,7 +831,8 @@ class UniversalGraspPlaceEngine:
                         break
                     stable = stable + 1 if previous is not None and abs(width - previous) < 0.0005 else 0
                     not_closing = previous is not None and width >= previous - 0.002
-                    if not_closing and width > width_m + 0.035 and cmd_floor > hand.min_aperture_m:
+                    tol = 0.006 if self._deadband_linkage else 0.035
+                    if not_closing and width > width_m + tol and cmd_floor > hand.min_aperture_m:
                         cmd_floor = max(hand.min_aperture_m, cmd_floor - 0.008)
                         stable = 0
                         previous = width
@@ -855,6 +877,16 @@ class UniversalGraspPlaceEngine:
     def _pivoting_jaw(self) -> bool:
         return self._tcp_hand.kind == "hinge_jaw" or self._linked_jaw
 
+    @property
+    def _deadband_linkage(self) -> bool:
+        """Linkage whose calibrated aperture saturates at min_aperture over multiple samples."""
+        samples = self._tcp_hand.aperture_samples_m
+        return (
+            self._pivoting_jaw
+            and samples is not None
+            and int(np.count_nonzero(np.asarray(samples) <= self._tcp_hand.min_aperture_m + 1e-6)) >= 2
+        )
+
     def _close_grasp(
         self, obs: RobotObservation, grasp: GraspCandidate, obj: PerceivedObject,
     ) -> tuple[RobotObservation, GraspCandidate]:
@@ -863,7 +895,9 @@ class UniversalGraspPlaceEngine:
 
         hand = self._tcp_hand
         if self._pivoting_jaw:
-            floor, squeeze, ticks, hold_ticks = hand.min_aperture_m + 0.005, 0.012, 5, 22
+            floor = hand.min_aperture_m if self._deadband_linkage else hand.min_aperture_m + 0.005
+            squeeze = 0.040 if self._deadband_linkage else 0.012
+            ticks, hold_ticks = 5, 22
         elif hand.kind == "parallel_jaw" and hand.max_aperture_m <= 0.075:
             floor, squeeze, ticks, hold_ticks = hand.min_aperture_m, 0.060, 3, 22
         else:

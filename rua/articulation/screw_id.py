@@ -195,8 +195,14 @@ class ScrewAxisIdentifier:
                     # leaving 2N-6 residual coordinates. Use the corresponding
                     # F-test ratio as a small-sample penalty for fitting noise.
                     gain = min(0.85, 0.001 ** (1 / (2 * len(p) - 6)))
+                    # Without wrist rotation, reject shallow-sag noise circles
+                    # caused by small arm droop along a straight drawer rail.
+                    shallow_sag = spread < 0.035 and rms_rev > 5e-5 and (
+                        radius > 0.85 or rms_prism < 0.0015 or span / radius < 0.25
+                    )
                     if (
-                        0.01 <= radius <= 2.0 and (rms_prism > .00035 or rms_rev < .00001)
+                        not shallow_sag
+                        and 0.01 <= radius <= 2.0 and (rms_prism > .00035 or rms_rev < .00001)
                         and rms_rev < gain * rms_prism
                         and (circle is None or (
                             len(p) >= 8 and circle[3] > max(.00005, 2 * rms_rev)

@@ -745,3 +745,21 @@ def test_g9_holds_last_command_for_1000_audit_samples_and_rejects_gaps():
     packet.pop()
     with pytest.raises(RuntimeError, match="Incomplete"):
         _settle(port, sensor, [], {})
+
+
+def test_verify_socket_ignores_single_pixel_edge_outlier_while_catching_real_shift():
+    f = _Encoders(INSERT)
+    orig_socket = f.coordinator.perceiver.objects[1]
+    noisy_pts = np.vstack([orig_socket.points, orig_socket.points[:1] + [0.025, -0.025, 0.0]])
+    noisy_socket = replace(orig_socket, points=noisy_pts)
+
+    def observe():
+        if f.commands:
+            clouds = f.coordinator.perceiver
+            clouds.objects = (clouds.objects[0], noisy_socket)
+        return f.observe()
+
+    f.port.observe = observe
+    trace = f.run()
+    assert trace.success, trace.reason
+    assert trace.metrics["press_socket_shift_m"] < 0.002

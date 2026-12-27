@@ -1083,3 +1083,25 @@ def test_step_budget_and_exhausted_search():
     assert not trace.success and trace.reason == "search_exhausted"
     assert trace.spiral_points_searched == len(list(SpiralSearchPolicy(0.002)))
     assert not hal.released
+
+
+def test_slow_opening_multilink_jaw_completes_release_and_vertical_rim_snaps_small_tilt():
+    class SlowJawHAL(MockHAL):
+        def step(self, action, *, mode="joint_pos"):
+            cmd = action.copy()
+            # Multi-link fingers open at 4 mm/tick, taking > 8 ticks past 50% span.
+            delta = np.clip(cmd[self.fingers] - self.q[self.fingers], -0.02, 0.004)
+            cmd[self.fingers] = self.q[self.fingers] + delta
+            return super().step(cmd, mode=mode)
+
+    hal = SlowJawHAL(dx=0.004)
+    trace = hal.execute(max_wedge_recoveries=5)
+    assert trace.success and hal.released
+
+    # Tabletop socket face with 3 deg D435 tilt snaps cleanly to world -Z.
+    xy = np.mgrid[-0.045:0.0451:0.003, -0.045:0.0451:0.003].reshape(2, -1).T
+    xy = xy[np.max(np.abs(xy), axis=1) > 0.016]
+    z = xy[:, 0] * np.tan(np.deg2rad(3.0))
+    pts = np.column_stack((xy, z))
+    _, axis = estimate_socket_entry_from_cloud(pts, insert_axis_hint=np.array([0.0, 0.0, -1.0]))
+    np.testing.assert_array_equal(axis, [0.0, 0.0, -1.0])

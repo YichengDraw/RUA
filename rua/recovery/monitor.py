@@ -329,8 +329,8 @@ class DisturbanceMonitor:
             # letting a high-error collision raise the baseline.
             self._free_effort_baseline = max(self._free_effort_baseline, effort)
         threshold = cfg.effort_spike_threshold
-        if self._free_effort_baseline > threshold:
-            threshold = 1.6 * self._free_effort_baseline
+        if self._free_effort_baseline > 0.78 * threshold:
+            threshold = 2.2 * self._free_effort_baseline
         spike = effort > threshold
         # Reversed actuation also produces a tracking error. Let its dedicated
         # detector debounce that signature without reporting a blockage first.

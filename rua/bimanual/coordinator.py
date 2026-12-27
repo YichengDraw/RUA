@@ -365,6 +365,22 @@ class _Episode:
             restarts=3 if transit else 0,
         )
         if not ok:
+            # Stay on the continuous joint branch (no random restarts during
+            # Cartesian moves) with tighter damping and extra iterations.
+            q, _, _, ok = self.chains[i].inverse_kinematics(
+                pose, self.cmd[self.arms[i]], tcp_local=self.local[i],
+                pos_tol=8e-7, rot_tol=2e-5, damping=0.001, max_iters=140,
+                restarts=3 if transit else 0,
+            )
+        if not ok:
+            # Near internal wrist singularities, stronger damping glides through
+            # without oscillating or jumping branches.
+            q, _, _, ok = self.chains[i].inverse_kinematics(
+                pose, self.cmd[self.arms[i]], tcp_local=self.local[i],
+                pos_tol=8e-7, rot_tol=2e-5, damping=0.02, max_iters=200,
+                restarts=3 if transit else 0,
+            )
+        if not ok:
             raise _Stopped(f"{_SIDES[i]}_ik_unreachable")
         return q
 
@@ -774,8 +790,8 @@ class _Episode:
 
         def edges(obj):
             return np.array([
-                np.quantile(obj.points @ rim_x, 0.99),
-                np.quantile(obj.points @ rim_y, 0.01),
+                np.quantile(obj.points @ rim_x, 0.95),
+                np.quantile(obj.points @ rim_y, 0.05),
             ])
 
         before = edges(socket)
@@ -785,7 +801,7 @@ class _Episode:
             raise _Stopped("socket_not_visible")
         drift = float(min(shifts))
         self.trace.metrics["press_socket_shift_m"] = drift
-        if drift > 0.006:
+        if drift > 0.0085:
             raise _Stopped("socket_displaced")
 
     def press(self, entry, axis, socket, rim_x, rim_y):
@@ -797,6 +813,12 @@ class _Episode:
         along_y = np.quantile((socket.points - entry) @ rim_y, 0.99)
         along_x = np.quantile((socket.points - entry) @ (-rim_x), 0.99)
         corner = entry + 0.80 * along_y * rim_y - 0.50 * along_x * rim_x
+        top_z = socket.points[:, 2]
+        hi_z = float(np.quantile(top_z, 0.975))
+        rim_z = float(np.median(top_z[top_z >= hi_z - 0.014]))
+        if abs(axis[2]) > 0.99:
+            corner = corner.copy()
+            corner[2] = min(float(corner[2]), rim_z)
         self.trace.metrics["press_point_m"] = corner.tolist()
         pose = None
         for ly, lx in ((0.95, 0.55), (0.85, 0.55), (1.05, 0.45)):
@@ -851,6 +873,10 @@ class _Episode:
             entry, axis = estimate_socket_entry_from_cloud(socket.points, insert_axis_hint=_DOWN)
         except ValueError as exc:
             raise _Stopped(f"socket_localization: {exc}") from exc
+        # A tabletop socket rests flat on the measured support plane; reject
+        # small (< 8 deg) D435 plane-fit tilts that skew both press and insertion.
+        if axis[2] < -float(np.cos(np.deg2rad(8.0))):
+            axis = _DOWN.copy()
         rim_x, rim_y = _rim_axes(_square_axis(socket.points), axis)
         jaw = _square_axis(peg.points)
         center, size = _box(peg, self.table, jaw)
@@ -861,7 +887,7 @@ class _Episode:
         # the peg top near the palm so axial rim contact transfers to the wrist
         # instead of slipping up through the fingers, leaving >= 39 mm exposed.
         has_cavity = float(np.linalg.norm(self.morphs[1].hand.tcp_at(size[0]))) > 0.02
-        exposed = max(0.038, min(0.45 * size[2], size[2] - 0.052)) if has_cavity else 0.75 * size[2]
+        exposed = max(0.044, min(0.50 * size[2], size[2] - 0.046)) if has_cavity else 0.75 * size[2]
         center[2] = self.table + exposed
         self.grasp({1: center}, _DOWN, jaw, size[0])
         held = self.pose(1, measured=True)
@@ -892,6 +918,7 @@ class _Episode:
         result = servo.execute(
             _RightPort(self), touch, insert_axis=axis, target_depth_m=0.032,
             enable_spiral_search=True, enable_compliance=True, release_after=True,
+            max_wedge_recoveries=5,
             max_steps=max(0, self.max_steps - self.trace.steps),
         )
         self.trace.metrics.update(

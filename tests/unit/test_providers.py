@@ -83,10 +83,10 @@ def endpoint(monkeypatch):
 def test_multimodal_sse_with_usage(endpoint):
     endpoint.content = [
         ": heartbeat\r\n\r\n",
-        0.012,
+        0.04,
         'event: message\r\ndata: {"model":"resolved","choices":[\r\n'
         'data: {"delta":{"role":"assistant","reasoning_content":"private"}}]}\r\n\r\n',
-        0.012,
+        0.08,
         'data: {"choices":[{"delta":{"content":"抓"}}]}\n\n',
         'data: {"choices":[{"delta":{"content":"取"},"finish_reason":"stop"}]}\n\n',
         'data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n',

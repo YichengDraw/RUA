@@ -212,7 +212,10 @@ def _entry_plane(
         n = normal if normal @ hint >= 0 else -normal
         if occluded and n @ hint < 0.85:
             raise ValueError("socket face turned away from the approach")
-    if n[2] < -np.cos(np.deg2rad(1)):
+    # Tabletop horizontal sockets routinely show 2-4 deg SVD normal tilt under
+    # noisy D435 depth; snap near-vertical faces cleanly to world -Z.
+    snap_deg = 5.0 if hint[2] < -0.99 else 1.0
+    if n[2] < -np.cos(np.deg2rad(snap_deg)):
         n = np.array([0.0, 0.0, -1.0])
     return center, n
 

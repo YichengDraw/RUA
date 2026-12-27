@@ -2,6 +2,14 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md)
 
+## Released · `v1.2.0` — Bimanual, Counterbore Mating, Workshop & Tool-Use Frontier Breakthroughs
+
+### 80% Bimanual Mastery, 93% MuJoCo / 50% ManiSkill Non-Prehensile & Doubled Tendon Mating (`seeds 500–504` / `500–502`, commit `4435af6`)
+- **M5 · Dual-Arm Bimanual Jumps to `24/30 (80.0%)` (`rua/bimanual/coordinator.py`, `rua/mating/controller.py`, G9)**: Elevated-hover coupled ESDF transit on the continuous `preferred_q` branch, minimal-tilt sub-arc re-pitching, counterbore-ledge spiral resumption, and quantile-trimmed dense peg yaw lift untouched holdout (`seeds 500–504`, 60 eps, `0` collisions) by **+16.7 pp vs `v1.1.0`** (**+30.0 pp vs `v1.0.0`**, **+66.7 pp** vs single-arm `4/30`): **`dual_carry` hits `10/10 (100.0%)`** across BOTH `Dual-Panda` and `Dual-XArm7` (`0.00°` tilt, `Dual-XArm7` `+60 pp`), **`handoff` hits `9/10 (90.0%, Dual-XArm7 5/5)`**, and **`Dual-XArm7 stabilized_insert` climbs to `3/5 (60%)`** while cutting overall socket drift **-74.6%** (`25.2 -> 6.4 mm`).
+- **M4 · Non-Prehensile & Tool-Use Breakthrough (`rua/nonprehensile/`, `rua/perception/scene.py`, G7)**: High-clearance fast `flat_pull` settling, secondary-axis tail-occluded L-hook fitting, linear cantilever-droop self-masking for poking tools, fast post-release upright settling, and low-resolution sparse-scene cluster fallback lift **G7 MuJoCo to `14/15 (93.3%, +20.0 pp)`** (`push 5/5`, `upright 5/5`, **`L-hook` doubled `40% -> 80%`**) and **G7 ManiSkill to `15/30 (50.0%, +16.7 pp)`** (`PushCube-v1 5/5`, `PullCube-v1 5/5`, `LiftPegUpright-v1 2/5`, plus the **first-ever sealed holdout pass on `PullCubeTool-v1`**).
+- **M3 & G8 · Tendon-Safe Tight Mating & Live 4-Stage Workshop (`rua/mating/controller.py`, `rua/mating/spiral_search.py`, `rua/primitives/manipulation.py`, G6, G8)**: Unloaded spiral transfer lifts (`1.4 mm`), compliant rim-threshold guards, bezel-slab vertical midpoint recovery, progressive light-probe spiral search, and anchored `70%` jaw-collapse detection double **`G6-MJ Panda` `40% -> 80% (4/5)`** (`G6-MJ 8/10 = 80.0%`, `0` jaw-spread) and double **`G8` live Codex `gpt-6.2-sol` `33.3% -> 66.7% (2/3)`** alongside **DSH `deepseek-flash` `2/3 (66.7%)`** (`4/6 = 66.7%` live LLM combined).
+- **Core Stability & Test Suite Hardening**: `G2-MJ` clutter climbs to **`24/25 (96.0%)`**, `G1` `IIWA` climbs to **`8/9 (88.9%)`**, `G4` holds **`33/33 (100%)`**, and **8 new physics/perception unit regression tests** bring CI to **785 non-MuJoCo + 11 MuJoCo + 23 AST firewall tests passing**.
+
 ## Released · `v1.1.0` — Industrial Mastery & Generalization Push
 
 ### Zero-Shot Heavy-Arm & 4-Bar Linkage Generalization, Stabilized Bimanual Insertion & 9× Sharper Articulation (`seeds 400–404` / `400–402`)
@@ -46,11 +54,11 @@
   - **G2 Clutter & native tasks**: `88.0%` MuJoCo (`23.7×` faster planning than MPLib 0.1.1, `3.9×` lower force than top-down) and `85.0%` ManiSkill 3.0 (`6.1×` faster planning, 16 unseen YCB shapes).
   - **G3 Live recovery**: `40/40 (100%)` recovery across mid-air drop, knock, camera bump, and live rewiring (`50–200 ms` detection, `0` false alarms in 30 nominal trials).
 
-## Planned · `v1.2+`
+## Planned · `v1.3+`
 
 | Priority | Milestone | Verification Target |
 | --- | --- | --- |
-| 1 | **Bimanual singularity avoidance, G6 Panda spiral & G8 workshop mastery (`v1.2.0`)** | Eliminate `Dual-XArm7 dual_carry` J3/J5 wrist singularities (target `>=80%`), raise `G6 Panda` spiral seating (`40% -> >=80%`), resolve `G8` drawer-confined peg grasp/mate failures (`>=80%`), and improve `G7` L-hook & ManiSkill non-prehensile tasks — verified on a fresh `seeds 500–504` holdout. |
-| 2 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
-| 3 | **Sub-millimetre side mating & dense VFM grounding** | Close the ManiSkill 3.0 `PegInsertionSide-v1` / `PlugCharger-v1` horizon gap and pair Contact-GraspNet / SigLIP2 / SAM2 alongside pure geometry and CLIP on identical frames and noise. |
+| 1 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
+| 2 | **Sub-millimetre ManiSkill side mating & `PushT-v1`** | Close the ManiSkill 3.0 `PegInsertionSide-v1` / `PlugCharger-v1` tight-horizon gap (`PlugCharger` `2/5` on dev `0–4`, `0/5` on `500–504` holdout), add closed-loop T-block SE(2) planar pushing for `PushT-v1`, and tighten `G8` drawer-confined peg grasp reliability on unseen seeds. |
+| 3 | **Dense VFM grounding & learned grasp priors** | Pair Contact-GraspNet / SigLIP2 / SAM2 alongside pure geometry and CLIP on identical noisy RGB-D frames in `G11`. |
 | 4 | **Dexterous multi-finger in-hand manipulation** | Tactile and finger-level in-hand reorientation extending `MorphologyAnalyzer` 3–5 digit hands into closed-loop regrasping. |

@@ -1,8 +1,63 @@
-# RUA v1.1.0 · Benchmark protocol and results
+# RUA v1.2.0 · Benchmark protocol and results
 
-[Overview](../README.md) · [`v1.1.0` Holdout (`G1–G11`)](#v110-sealed-holdout-g1g11-seeds-400404) · [`v1.0.0` Holdout (`300–304`)](#v100-sealed-holdout-g1g11-seeds-300304) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [G5](#g5-articulated-manipulation) · [G6](#g6-tight-clearance-mating) · [G7](#g7-non-prehensile-manipulation) · [G8](#g8-chained-4-stage-workshop-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
+[Overview](../README.md) · [`v1.2.0` Holdout (`G1–G11`, `500–504`)](#v120-sealed-holdout-g1g11-seeds-500504) · [`v1.1.0` Holdout (`400–404`)](#v110-sealed-holdout-g1g11-seeds-400404) · [`v1.0.0` Holdout (`300–304`)](#v100-sealed-holdout-g1g11-seeds-300304) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
 
-These sealed holdout runs measure **eleven manipulation gauntlets (`G1–G11`)** in live simulation. Below, the **`v1.1.0` Fresh Sealed Holdout (`seeds 400–404` / `400–402`, 754 episodes, 20 SHA-256 receipts, 0 execution errors)** evaluates the frozen `v1.1.0` engine—unlocking zero-shot KUKA `IIWA`, raising bimanual `stabilized_insert` 5× (`10% -> 50%`), hitting 100% (`22/22`) across all three `G10` agentic providers, and sharpening `G5` articulation 9×—followed by the preserved `v1.0.0` (`seeds 300–304`) and `v0.2.0–v0.3.0` (`seeds 100–119` / `200–209`) historical holdout archives and canonical SHA-256 ledgers.
+These sealed holdout runs measure **eleven manipulation gauntlets (`G1–G11`)** in live simulation. Below, the **`v1.2.0` Fresh Sealed Holdout (`seeds 500–504` / `500–502`, 754 episodes, 20 SHA-256 receipts)** evaluates the frozen `v1.2.0` engine (`4435af6`)—pushing `G9` dual-arm bimanual coordination to **80.0%** (`100%` `dual_carry` across BOTH `Dual-Panda` and `Dual-XArm7`), lifting `G7` non-prehensile manipulation to **93.3%** (MuJoCo) and **50.0%** (ManiSkill, including the first-ever sealed holdout pass on `PullCubeTool-v1`), doubling `G6-MJ Panda` mating (`40% -> 80%`) and `G8` live Codex `gpt-6.2-sol` (`33.3% -> 66.7%`), and lifting `G2-MJ` clutter to **96.0%**—followed by the preserved `v1.1.0` (`400–404`), `v1.0.0` (`300–304`), and `v0.2.0–v0.3.0` historical holdout archives and canonical SHA-256 ledgers.
+
+## `v1.2.0` Sealed Holdout (`G1–G11`, seeds `500–504`)
+
+All `v1.2.0` runs evaluate the frozen `v1.2.0` codebase (`4435af6`) on a **brand-new untouched holdout split (`seeds 500–504` or `500–502`)** that was never inspected during development. Every JSON receipt passes `benchmarks.auditor.verify_receipt` (`20/20` SHA-256 match) and is bundled into the zero-external-link `rua_v12_studio.html` report attached to Release `v1.2.0`.
+
+### G9 Dual-Arm Bimanual Coordination (`v1.2.0`, 60 episodes)
+
+[Runner](../benchmarks/gauntlet9_bimanual.py) · 500 Hz MuJoCo `DualArmMuJoCoHAL` · RealSense D435 noise · `Dual-Panda` & `Dual-XArm7` · `seeds 500–504` · **0 execution errors, 0 inter-arm collisions**.
+
+| Robot | Task | Dual-Arm (`v1.2.0`) | Single-Arm Baseline | Key Physical Diagnostics |
+| --- | --- | ---: | ---: | --- |
+| Dual-Panda | `bimanual_handoff` | **4/5 (80%)** | 0/5 (0%) | Passing XY `4.1 mm`, min arm clearance `88.9 mm`, `0.0 mm` unsupported fall |
+| Dual-XArm7 | `bimanual_handoff` | **5/5 (100%)** | 0/5 (0%) | Landing XY `6.9 mm`, min arm clearance `12.2 mm`, `0.0 mm` unsupported fall |
+| Dual-Panda | `bimanual_dual_carry` | **5/5 (100%)** | 0/5 (0%) | Final tilt **`0.00°`** vs `4.5°` single-carry, XY err `13.0 mm`, min clearance `141.5 mm` |
+| Dual-XArm7 | `bimanual_dual_carry` | **5/5 (100%)** | 0/5 (0%) | Final tilt **`0.00°`** vs `26.4°` single-carry, XY err `3.8 mm`, min clearance `127.1 mm` (**+60 pp vs `v1.1.0`**) |
+| Dual-Panda | `bimanual_stabilize_insert` | **2/5 (40%)** | 2/5 (40%) | Socket drift `22.06 -> 6.72 mm` (**`-15.34 mm`**), mean depth `22.3 -> 24.2 mm`, peak force `43.7 -> 35.5 N` |
+| Dual-XArm7 | `bimanual_stabilize_insert` | **3/5 (60%)** | 2/5 (40%) | Socket drift `28.35 -> 6.07 mm` (**`-22.28 mm`**), mean depth `21.3 -> 43.2 mm`, tilt **`0.02°`**, peak force `316.2 -> 216.9 N` |
+| **All G9** | **3 bimanual tasks × 2 cells** | **24/30 (80.0%)** | **4/30 (13.3%)** | **+66.7 pp** overall (**+16.7 pp vs `v1.1.0`**, **+30.0 pp vs `v1.0.0`**); `dual_carry` **`10/10 (100%)`**, drift **`-74.6%`** (`25.21 -> 6.40 mm`) |
+
+### G10 Closed-Loop Multi-Turn Agentic Workshop (`v1.2.0`)
+
+[Runner](../benchmarks/gauntlet10_agentic.py) · 500 Hz MuJoCo Panda · RealSense D435 noise · paired `rua_agentic` vs `single_shot` · **20/22 (90.9%)** across all three providers (`1` `BudgetExceeded` error row on `DSH s500`).
+
+| Provider & Model | Seeds | `surprise_blocked_zone` (Agentic / 1-Shot) | `surprise_two_zone_relocate` (Agentic / 1-Shot) | Total (Agentic / 1-Shot) | Mean XY err (mm) | Mean Ready |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Oracle Mock** | `500–504` | **4/5 (80%)** / 0/5 (0%) | **5/5 (100%)** / 0/5 (0%) | **9/10 (90.0%)** / **0/10 (0%)** | **43.6** / 289.4 | 0.00 s |
+| **Codex CLI `gpt-6.2-sol`** | `500–502` | **3/3 (100%)** / 3/3 (100%) | **3/3 (100%)** / 3/3 (100%) | **6/6 (100.0%)** / 6/6 (100.0%) | **5.3** / 5.7 | **19.60 s** |
+| **DSH `deepseek-flash`** | `500–502` | **2/3 (66.7%)** / 3/3 (100%) | **3/3 (100%)** / 1/3 (33.3%) | **5/6 (83.3%)** / 4/6 (66.7%) | 69.5 / 68.1 | 21.35 s |
+
+### G11 Open-Vocabulary VFM Grounding & Closed-Loop Pick (`v1.2.0`, 96 paired queries)
+
+[Runner](../benchmarks/gauntlet11_vfm_grounding.py) · `openai/clip-vit-base-patch32` (`100%` active) vs deterministic `rua_geometry_only` on identical noisy RGB-D frames (`seeds 500–502`, 0 errors).
+
+| Suite | Method | Queries | Top-1 Accuracy | Mean Centroid Err | Closed-Loop Pick (`--execute`) | Mean Grounding |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `maniskill_ycb_clutter` | `rua_geometry_only` | 30 | 16/30 (53.3%) | 180.1 mm | 7/30 (23.3%) | 3.3 ms |
+| `maniskill_ycb_clutter` | **`rua_vfm` (CLIP ViT-B/32)** | 30 | **21/30 (70.0%, +16.7 pp)** | **137.6 mm (-23.6%)** | **10/30 (33.3%, +10.0 pp)** | 784.6 ms |
+| `mujoco_relational` | `rua_geometry_only` | 18 | 14/18 (77.8%) | 43.2 mm | — | 6.9 ms |
+| `mujoco_relational` | **`rua_vfm` (CLIP ViT-B/32)** | 18 | **15/18 (83.3%, +5.6 pp)** | **41.6 mm (-3.7%)** | — | 82.9 ms |
+
+### G1–G8 Core & Universal Single-Arm Holdout (`v1.2.0`, seeds `500–504` / `500–502`)
+
+| Gauntlet | Suite / Scope | `v1.2.0` RUA Result | Paired Baseline / Notes |
+| --- | --- | --- | --- |
+| **G1** | 10 robots × `500–502` (150 eps) | **6 working arms 49/54 (90.7%)** (`Nom 17/18`, `Wir+ 16/18`, `Cam+ 16/18`); **`IIWA` climbs to `8/9 (88.9%)`** (`Nom 3/3, Cam+ 3/3, Wir+ 2/3`); all 10 arms `17/30 / 17/30 / 16/30` | Wiring− `0/30` (1 MuJoCo QACC clock-drift err on uncalibrated `UR5e s502`); Camera− `5/30`; `0` errors across all 90 Nom/Wir+/Cam+ runs; `Panda/XArm7/Sawyer/i2rt_yam` **9/9 (100%)**, `Kinova3 Wir+ 1/3`; camera err `0.30° / 5.84 mm` |
+| **G2** | MuJoCo × `500–504` (100 eps) | **24/25 (96.0%, +8.0 pp vs `v1.1.0`)** (`tabletop/clutter/divider/shelf 5/5`, `bin 4/5`) | Top-down A `12/25 (48.0%, 164.7 N)` vs RUA `58.0 N` (**2.8× gentler**); Joint-RRT B `22/25 (88.0%)`; Oracle C `13/25 (52.0%)`; `0` errors |
+| **G2** | ManiSkill × `500–504` (40 eps) | **9/10 (90.0%)**: `PickCube-v1` **5/5 (100%)**, `StackCube-v1` **4/5 (80%)** | `B · MPLib` unavailable under NumPy 2.2.6 ABI; Top-down A `7/10 (80.2 mm)`, Oracle C `9/10 (7.1 mm)` vs RUA **`8.0 mm`** err (**10× tighter** than A) |
+| **G3** | Live Recovery × `500–504` (40 eps) | Recovery ON **19/20 (95.0%)** (`drop / knock / bump` **5/5**, `rewire 4/5`) | Recovery OFF **0/20 (0.0%)**; XY err `26.4 vs 473.5 mm`, peak force **`46.3 N` vs `200.5 N`** (**4.3× gentler**), `0` errors |
+| **G4** | Agent DX (`500–504` / `500–502`) | Mock **15/15 (100%)** · **Codex `gpt-6.2-sol`** **9/9 (100%)** · **DSH `deepseek-flash`** **9/9 (100%)** | `0` errors across all 33 eps; live mean ready **`11.59 s`** (`gpt-6.2-sol`, `9.13–14.10 s`) / **`21.07 s`** (`deepseek-flash`, `2.69–58.72 s`) |
+| **G5** | Articulation × `500–504` (90 eps) | **All 3 robots 34/45 (75.6%)** · **`XArm7 15/15 (100%)`**, `Panda 12/15`, `i2rt_yam` drawer **5/5 (100%)**, door `2/5` | Blind pull `21/45 (46.7%)`, doors **`1/15 (6.7%)`** vs RUA **`9/15 (60.0%)`** (**+53.3 pp**); `0` errors |
+| **G6** | Mating × `500–504` (40 eps) | MuJoCo **8/10 (80.0%, +10.0 pp vs `v1.1.0`)** (**`Panda` doubled `2/5 -> 4/5 = 80%`**, `XArm7 4/5 = 80%`); ManiSkill `0/10` | MuJoCo open-loop **3/10 (30.0%)** (`Panda 0/5`); RUA passes seat `45.0 mm` depth, `0.91 mm` radial err, `0` jaw-spread; `PlugCharger` `2/5` on dev `0–4`, `0/5` on `500–504` horizon |
+| **G7** | Non-Prehensile × `500–504` (50 eps) | MuJoCo **14/15 (93.3%, +20.0 pp vs `v1.1.0`)** (`push 5/5`, `upright 5/5`, **`L-hook 4/5 = 80%`**); ManiSkill **15/30 (50.0%, +16.7 pp vs `v1.1.0`)** (`PushCube 5/5`, `PullCube 5/5`, `PokeCube 2/5`, `LiftPegUpright 2/5`, **`PullCubeTool 1/5`**) | MuJoCo open-loop push `0/5` (`215.4 vs 22.6 mm`); MuJoCo L-hook doubled (`40% -> 80%`); ManiSkill **first-ever sealed holdout pass on `PullCubeTool-v1`**; `PushT-v1 0/5` open frontier |
+| **G8** | 4-Stage Workshop (`500–504` / `500–502`) | **Codex `gpt-6.2-sol`** **2/3 (66.7%, doubled vs `v1.1.0`, comp `3/3`)** · **DSH `deepseek-flash`** **2/3 (66.7%)** · Mock **1/5 (20.0%, comp `5/5`)** | **Live LLMs 4/6 (66.7%, +16.7 pp)**, `0` execution errors; all 5 passing runs seat **`44.0 mm`** (`1.04–1.56 mm` rad) & close drawer to **`0.00 mm`** |
+
+---
 
 ## `v1.1.0` Sealed Holdout (`G1–G11`, seeds `400–404`)
 
@@ -1133,6 +1188,31 @@ done
 ```
 
 The ledger identifies the original sealed payloads. Recomputed digests matched all eight summaries. Low and Mock include 2 and 5 additional open-loop rows respectively. The payloads record runtime versions and episode data but omit a source commit and complete asset revisions. The [milestones](../ROADMAP.md) describe repository history. These commands reproduce the evaluation schedules. New timings, model outputs and MPLib sampling can change results and will change receipt digests.
+
+### `v1.2.0` Sealed Holdout Receipts (`seeds 500–504` / `500–502`, 754 episodes, commit `4435af6`)
+
+| Receipt stem | Episodes | SHA-256 of canonical payload |
+| --- | ---: | ---: |
+| `g1_embodiment_holdout` | 150 | `ff0fa156de83adbee1e639b464e19793470aa62a8413ce58d3ae93eb7c9fb91c` |
+| `g2_mujoco_holdout` | 100 | `735ddf36f671f0c61349d1b6ca5f1f7b04a1e6498449b8bb460c00800cb0a2a5` |
+| `g2_maniskill_holdout` | 40 | `412768cfcb4fb973adb4c910e82b6aef3c75073191c4f782d5ea8c92310462e2` |
+| `g3_recovery_holdout` | 40 | `b701c9311679b35c26e406536bc261f9b46a1303c6dae210aaf18ba38697b43c` |
+| `g4_mock_holdout` | 15 | `e16e9c0d88f3c122b67c089d74b3fb82eb4d5590fda375584f2950c423dea25e` |
+| `g4_codex_holdout` | 9 | `76c812969011402174104f8e5a8fb8eec650dcea85dfa36848960784ccd8510a` |
+| `g4_dsh_holdout` | 9 | `0ea249b65222f1bd1b0a9bd3db8d32e26bb57bfdc27b3498d1889c5d03256234` |
+| `g5_articulated_holdout` | 90 | `66297c3d5c92e12a3324f5ca471095493e8588b20b87e752dc9031822d64356e` |
+| `g6_mujoco_holdout` | 20 | `acd07b2aec05540794328f5538f9258769c35d709cc532bc6ec87351f7d6f215` |
+| `g6_maniskill_holdout` | 20 | `67fb0e891be6a611cb24154f7653b701cb13270acfba70ace2716026a825d86d` |
+| `g7_mujoco_holdout` | 20 | `5c914860cee8eb969532a61996a21492f262f7e48f01bd44ffad11b39e2d283e` |
+| `g7_maniskill_holdout` | 30 | `d0238112dd2b8f4c9d1e373589aef9647de14f3b6ce6f9688f7b310f4e0d25dd` |
+| `g8_mock_holdout` | 5 | `f331571f521ab91969e8a9fd54c5fe6f05cbc542b9042f9eb19637e97c9cac8f` |
+| `g8_codex_holdout` | 3 | `dcbd35bc488a1f3eecccc96386a87b9069b5732a6a26dabc8a5118f75165add6` |
+| `g8_dsh_holdout` | 3 | `d9003f32ad9bdd5121ec687a470302037e614c7c41b9e1121521266b54f4b178` |
+| `g9_bimanual_holdout` | 60 | `a5f4e38165d105f24cb33196d807bced87d77ec4a96f5ad3e6d5c9bf81e07820` |
+| `g10_mock_holdout` | 20 | `d7ae02ac13899f3ffb0be72e53460dc5f6710b93aa314c9f200d42e2401ddbc7` |
+| `g10_codex_holdout` | 12 | `d3bb1622607966f17a16d524201610e212a7f0a95402a208021556a44e547e0e` |
+| `g10_dsh_holdout` | 12 | `8974f044b1384563a25d2b6b4781c841f25a90670f86737b15e67b2fb5877135` |
+| `g11_vfm_holdout` | 96 | `4e117ef3a0a8f5c57e024854ec6b3ac55d93d9aee17b9aee619597455f98bb66` |
 
 ### `v1.1.0` Sealed Holdout Receipts (`seeds 400–404` / `400–402`, 754 episodes)
 

@@ -1,15 +1,15 @@
 """Lightweight open-vocabulary object grounder with zero-dependency geometric fallback.
 
-When ``enable_vfm=True`` and local cached ``torch`` + ``transformers`` + ``PIL``
-weights are available, scores cropped RGB views with CLIP/SigLIP text-image
-similarity and fuses that with 3D spatial/attribute reasoning. Otherwise runs
-purely on 3D geometry, perceptual CIELAB color naming, shape descriptors, and
-spatial relations with zero external dependencies.
+With ``enable_vfm=True``, CLIP/SigLIP scores multi-view RGB crops for each noun.
+The default path uses geometry, CIELAB color, shape and spatial relations.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import dataclass
+from math import ceil
 import re
 from typing import Any
 
@@ -85,9 +85,39 @@ _RELATION_PATTERNS: tuple[tuple[str, str], ...] = (
     ("beside", "near"),
 )
 
+# Share the vocabulary between the 3D scorer and the crop prompt builder.
+_TALL = {"tall", "tallest", "high"}
+_SHORT = {"short", "shortest", "flat", "flattest", "thin", "thinnest", "slim"}
+_WIDE = {"wide", "widest", "broad"}
+_LARGE = {"large", "largest", "big", "biggest", "huge"}
+_SMALL = {"small", "smallest", "tiny", "little", "mini"}
+_LONG = {"long", "longest", "slender"}
+_LEFT = {"left", "leftmost"}
+_RIGHT = {"right", "rightmost"}
+_FRONT = {"front", "frontmost"}
+_NEAR = {"near", "nearest", "closest"}
+_BACK = {"back", "backmost", "rear", "far", "farthest", "furthest"}
+_TOP = {"top", "highest", "upper", "uppermost"}
+_BOTTOM = {"bottom", "lowest", "lower"}
+_CENTER = {"center", "central", "middle"}
+_DIRECTIONS = _LEFT | _RIGHT | _FRONT | _BACK | _TOP | _BOTTOM | _CENTER
+_MEASUREMENTS = _TALL | _SHORT | _WIDE | _LARGE | _SMALL | _LONG | _DIRECTIONS | _NEAR
+_COLORS = _COLOR_PROTOTYPES_RGB.keys() | _COLOR_SYNONYMS.keys()
+_PROMPTS = ("a photo of a {}", "a tabletop {}", "{} on a table")
+
 
 def _tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9_]+", text.lower())
+
+
+def _noun_phrase(tokens: list[str]) -> str:
+    """Keep the crop's subject, leaving scene-level constraints to the 3D scorer."""
+    content = [
+        w for w in tokens if w not in _MEASUREMENTS and w not in {"a", "an", "the", "to", "on", "at"}
+    ]
+    # A colour word can itself be a noun, e.g. "an orange".
+    noun = [w for w in content if w not in _COLORS] or content
+    return " ".join(noun)
 
 
 def _is_hollow_estimate(obj: PerceivedObject) -> float:
@@ -144,8 +174,105 @@ def _normalized_rank(values: np.ndarray) -> np.ndarray:
     return (values - vmin) / (vmax - vmin)
 
 
+def _field(output: Any, name: str) -> Any:
+    return output.get(name) if isinstance(output, Mapping) else getattr(output, name, None)
+
+
+def _as_numpy(value: Any) -> np.ndarray:
+    """Accept tensors and Transformers 5 pooled feature outputs."""
+    pooled = _field(value, "pooler_output")
+    if pooled is not None:
+        value = pooled
+    if hasattr(value, "detach"):
+        value = value.detach()
+        if hasattr(value, "float"):
+            value = value.float()  # NumPy cannot represent torch.bfloat16.
+        value = value.cpu().numpy()
+    return np.asarray(value, dtype=np.float64)
+
+
+def _similarities(model: Any, inputs: dict[str, Any]) -> tuple[np.ndarray, bool]:
+    """Return crop × prompt scores and whether they are scaled model logits."""
+    try:
+        outputs = model(**inputs) if callable(model) else None
+    except (TypeError, NotImplementedError):
+        # Some encoder wrappers expose only the two modality-specific forwards.
+        if not hasattr(model, "get_image_features") or not hasattr(model, "get_text_features"):
+            raise
+        outputs = None
+    logits = _field(outputs, "logits_per_image")
+    if logits is not None:
+        return _as_numpy(logits), True
+
+    images = _field(outputs, "image_embeds")
+    texts = _field(outputs, "text_embeds")
+    if images is None or texts is None:
+        # Preserve SigLIP2 NaFlex patch masks and spatial shapes.
+        image_keys = ("pixel_values", "pixel_attention_mask", "spatial_shapes")
+        text_keys = ("input_ids", "attention_mask", "position_ids")
+        images = model.get_image_features(**{k: inputs[k] for k in image_keys if k in inputs})
+        texts = model.get_text_features(**{k: inputs[k] for k in text_keys if k in inputs})
+
+    def unit(features: Any) -> np.ndarray:
+        x = _as_numpy(features)
+        return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
+
+    return unit(images) @ unit(texts).T, False
+
+
+@dataclass(frozen=True)
+class _View:
+    """Visible bounding box in one calibrated image, before context padding."""
+
+    rgb: np.ndarray
+    left: int
+    top: int
+    width: int
+    height: int
+
+    def crop(self, pad: int) -> np.ndarray:
+        h, w = self.rgb.shape[:2]
+        left, top = self.left - pad, self.top - pad
+        width, height = self.width + 2 * pad, self.height + 2 * pad
+        side = max(width, height)
+        crop = np.full((side, side, 3), 127, dtype=np.uint8)
+        x = (side - width) // 2 + max(0, -left)
+        y = (side - height) // 2 + max(0, -top)
+        patch = self.rgb[max(0, top):min(h, top + height), max(0, left):min(w, left + width)]
+        crop[y:y + len(patch), x:x + patch.shape[1]] = patch
+        return crop
+
+
+@dataclass
+class _Phrase:
+    noun: str
+    scores: np.ndarray
+    contrast: float
+
+    def fuse(self, visual: np.ndarray, weight: float, *, relational: bool) -> None:
+        """Let informative measurements lead while keeping close matches distinguishable."""
+        visible = np.isfinite(visual)
+        semantic = np.zeros_like(self.scores)
+        semantic[visible] = _normalized_rank(visual[visible])
+        if np.ptp(semantic) == 0:
+            return  # Preserve geometry's scale for uninformative phrases.
+
+        # A full colour, size or positional cue contributes at least one point.
+        # Gaps below one point stay proportional even with distant outliers.
+        geometry = np.maximum(0.0, 1.0 - (self.scores.max() - self.scores))
+        weight -= self.contrast * max(0.0, weight - 0.30)
+        self.scores = (1.0 - weight) * geometry + weight * semantic
+        if relational:
+            # Keep phrase scores on the scale of a colour match for 3D relations.
+            self.scores *= 3.0
+
+
 class OpenVocabGrounder:
-    """Natural-language grounding over PerceivedObjects with optional lazy CLIP/SigLIP."""
+    """Ground nouns with optional lazy CLIP/SigLIP and measured 3D attributes.
+
+    ``vfm_weight`` is the maximum visual weight. A discriminating measurement
+    reduces it to at most 0.30 independently for each subject and anchor.
+    """
 
     def __init__(
         self,
@@ -154,16 +281,26 @@ class OpenVocabGrounder:
         model_name: str = "google/siglip-base-patch16-224",
         device: str | None = None,
         local_files_only: bool = True,
-        vfm_weight: float = 0.6,
+        vfm_weight: float = 0.75,
+        pad_px: int = 8,
     ) -> None:
         self.enable_vfm = bool(enable_vfm)
         self.model_name = model_name
         self.device = device
         self.local_files_only = bool(local_files_only)
         self.vfm_weight = float(np.clip(vfm_weight, 0.0, 1.0))
+        self.pad_px = max(0, int(pad_px))
         self._model: Any = None
         self._processor: Any = None
+        self._inference_mode = nullcontext
         self._vfm_ready: bool | None = None
+        self._vfm_active = False
+        self.vfm_error: str | None = None
+
+    @property
+    def vfm_active(self) -> bool:
+        """Whether the latest query actually obtained usable model scores."""
+        return self._vfm_active
 
     def _ensure_vfm(self) -> bool:
         if not self.enable_vfm:
@@ -182,22 +319,22 @@ class OpenVocabGrounder:
                 self.model_name, local_files_only=self.local_files_only
             ).to(dev)
             self._model.train(False)
+            self._inference_mode = torch.inference_mode
             self.device = dev
             self._vfm_ready = True
-        except Exception:
+        except Exception as exc:
             self._vfm_ready = False
+            self.vfm_error = f"{type(exc).__name__}: {exc}"
         return self._vfm_ready
 
-    def _crop_object_rgb(
-        self,
+    @staticmethod
+    def _object_views(
         obj: PerceivedObject,
         rgb_frames: Sequence[CameraFrame],
         wrist_pose: Transform | None = None,
-        pad_px: int = 8,
-    ) -> np.ndarray | None:
-        """Project 3D object points into calibrated RGB frames and pick clearest crop."""
-        best_crop: np.ndarray | None = None
-        best_area = 0
+    ) -> list[_View]:
+        """Rank complete projections by visible area. Keep partial views as a fallback."""
+        complete, partial = [], []
         for frame in rgb_frames:
             if frame.rgb is None or frame.intrinsics is None or frame.extrinsics is None:
                 continue
@@ -212,74 +349,103 @@ class OpenVocabGrounder:
                 continue
             p = pts_cam[front]
             K = np.asarray(frame.intrinsics, dtype=np.float64)
-            u = K[0, 0] * (p[:, 0] / p[:, 2]) + K[0, 2]
-            v = K[1, 1] * (p[:, 1] / p[:, 2]) + K[1, 2]
+            u = np.rint(K[0, 0] * (p[:, 0] / p[:, 2]) + K[0, 2]).astype(int)
+            v = np.rint(K[1, 1] * (p[:, 1] / p[:, 2]) + K[1, 2]).astype(int)
             h, w = frame.rgb.shape[:2]
             in_view = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-            if np.count_nonzero(in_view) < 4:
+            u, v = u[in_view], v[in_view]
+            if frame.depth_m is not None:
+                # A nearer surface can hide points recovered by another camera.
+                depth = frame.depth_m[v, u]
+                visible = (depth == 0) | (p[in_view, 2] <= depth + 0.015)
+                u, v = u[visible], v[visible]
+            if u.size < 4:
                 continue
-            u0 = max(0, int(np.floor(np.min(u[in_view]))) - pad_px)
-            u1 = min(w, int(np.ceil(np.max(u[in_view]))) + pad_px)
-            v0 = max(0, int(np.floor(np.min(v[in_view]))) - pad_px)
-            v1 = min(h, int(np.ceil(np.max(v[in_view]))) + pad_px)
-            area = max(0, u1 - u0) * max(0, v1 - v0)
-            if area > best_area and (u1 - u0) >= 4 and (v1 - v0) >= 4:
-                best_area = area
-                best_crop = np.array(frame.rgb[v0:v1, u0:u1], copy=True)
-        return best_crop
+            left, top = int(u.min()), int(v.min())
+            view = _View(frame.rgb, left, top, int(u.max()) - left + 1, int(v.max()) - top + 1)
+            quality = view.width * view.height * (u.size / len(obj.points))
+            candidates = complete if front.all() and in_view.all() else partial
+            candidates.append((quality, view))
+        best = sorted(complete or partial, key=lambda item: item[0], reverse=True)
+        return [view for _, view in best[:2]]
+
+    def _crop_object_rgb(
+        self,
+        obj: PerceivedObject,
+        rgb_frames: Sequence[CameraFrame],
+        wrist_pose: Transform | None = None,
+        pad_px: int | None = None,
+    ) -> np.ndarray | None:
+        """Extract the clearest single crop with an explicit pixel margin."""
+        views = self._object_views(obj, rgb_frames, wrist_pose)
+        pad = self.pad_px if pad_px is None else max(0, int(pad_px))
+        return views[0].crop(pad) if views else None
 
     def _vfm_scores(
         self,
         objects: Sequence[PerceivedObject],
-        query: str,
+        query: str | Sequence[str],
         rgb_frames: Sequence[CameraFrame],
         wrist_pose: Transform | None = None,
     ) -> np.ndarray | None:
-        if not rgb_frames or not self._ensure_vfm():
+        """Score visible crops for one or more cleaned nouns. -inf marks missing views."""
+        self._vfm_active = False
+        if not self.enable_vfm or not rgb_frames or not objects or not self._ensure_vfm():
             return None
+        self.vfm_error = None
         try:
-            from PIL import Image  # noqa: PLC0415
-            import torch  # noqa: PLC0415
-
-            crops: list[Any] = []
-            valid_idx: list[int] = []
+            crops = []
+            spans: dict[int, slice] = {}
             for i, obj in enumerate(objects):
-                crop = self._crop_object_rgb(obj, rgb_frames, wrist_pose=wrist_pose)
-                if crop is not None:
-                    crops.append(Image.fromarray(crop))
-                    valid_idx.append(i)
+                start = len(crops)
+                for view in self._object_views(obj, rgb_frames, wrist_pose):
+                    side = max(view.width, view.height)
+                    crops.append(view.crop(max(self.pad_px, ceil(0.15 * side))))
+                    crops.append(view.crop(max(self.pad_px + 16, ceil(0.35 * side))))
+                if len(crops) > start:
+                    spans[i] = slice(start, len(crops))
             if not crops:
+                self.vfm_error = "no visible calibrated RGB crops"
                 return None
 
+            nouns = [query] if isinstance(query, str) else query
+            texts = [template.format(noun) for noun in nouns for template in _PROMPTS]
+            config = getattr(self._model, "config", None)
+            text_config = getattr(config, "text_config", None)
+            length = getattr(text_config, "max_position_embeddings", None)
             inputs = self._processor(
-                text=[query], images=crops, return_tensors="pt", padding=True
+                text=texts, images=crops, return_tensors="pt", padding="max_length",
+                truncation=True, max_length=length,
             )
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            with torch.no_grad():
-                outputs = self._model(**inputs)
-                img_emb = outputs.image_embeds
-                txt_emb = outputs.text_embeds
-                img_emb = img_emb / img_emb.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                txt_emb = txt_emb / txt_emb.norm(dim=-1, keepdim=True).clamp(min=1e-6)
-                sims = (img_emb @ txt_emb.T).squeeze(-1).detach().cpu().numpy()
-
-            scores = np.zeros(len(objects), dtype=np.float64)
-            for idx, s in zip(valid_idx, sims):
-                scores[idx] = float(s)
-            return scores
-        except Exception:
+            inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
+            with self._inference_mode():
+                sims, is_logits = _similarities(self._model, inputs)
+            if sims.shape != (len(crops), len(texts)) or not np.isfinite(sims).all():
+                raise ValueError(f"invalid crop similarity matrix {sims.shape}")
+            # CLIP/SigLIP logits are scaled cosines. Average before softmax so each
+            # object competes once, regardless of how many cameras can see it.
+            sims = sims.reshape(len(crops), len(nouns), len(_PROMPTS))
+            pooled = np.stack([sims[span].mean(axis=(0, 2)) for span in spans.values()])
+            if is_logits:
+                weights = np.exp(pooled - pooled.max(axis=0, keepdims=True))
+                pooled = weights / weights.sum(axis=0, keepdims=True)
+            scores = np.full((len(objects), len(nouns)), -np.inf)
+            scores[list(spans)] = pooled
+            self._vfm_active = True
+            return scores[:, 0] if isinstance(query, str) else scores
+        except Exception as exc:
+            self.vfm_error = f"{type(exc).__name__}: {exc}"
             return None
 
-    def _score_attributes_only(
+    def _score_phrase(
         self, objects: Sequence[PerceivedObject], text: str
-    ) -> np.ndarray:
-        """Score objects against color, size, shape, and unary spatial tokens."""
+    ) -> _Phrase:
+        """Separate explicit measurements from shape priors inferred from a noun."""
         n = len(objects)
-        if n == 0:
-            return np.empty(0, dtype=np.float64)
         tokens = _tokenize(text)
         token_set = set(tokens)
         scores = np.zeros(n, dtype=np.float64)
+        measured = np.zeros(n, dtype=np.float64)
 
         centroids = np.array([o.centroid for o in objects], dtype=np.float64)
         heights = np.array([o.height_m for o in objects], dtype=np.float64)
@@ -320,21 +486,25 @@ class OpenVocabGrounder:
                     [1.0 if o.color_name == cname else 0.0 for o in objects],
                     dtype=np.float64,
                 )
-                scores += 2.2 * exact + 1.2 * lab_sim
+                measured += 2.2 * exact + 1.2 * lab_sim
 
-        # Size and shape descriptors
-        if token_set & {"tall", "tallest", "high"}:
-            scores += 1.0 * _normalized_rank(heights) + 0.6 * _normalized_rank(aspect_h)
-        if token_set & {"short", "shortest", "flat", "flattest", "thin", "thinnest", "slim"}:
-            scores += 0.9 * (1.0 - _normalized_rank(heights)) + 0.7 * _normalized_rank(flatness)
-        if token_set & {"wide", "widest", "broad"}:
-            scores += 1.2 * _normalized_rank(widths)
-        if token_set & {"large", "largest", "big", "biggest", "huge"}:
-            scores += 1.3 * _normalized_rank(vols)
-        if token_set & {"small", "smallest", "tiny", "little", "mini"}:
-            scores += 1.3 * (1.0 - _normalized_rank(vols))
-        if token_set & {"long", "longest", "slender", "stick", "rod", "pen", "bar"}:
+        # Explicit size descriptors
+        if token_set & _TALL:
+            measured += _normalized_rank(heights) + 0.6 * _normalized_rank(aspect_h)
+        if token_set & _SHORT:
+            measured += 0.9 * (1.0 - _normalized_rank(heights)) + 0.7 * _normalized_rank(flatness)
+        if token_set & _WIDE:
+            measured += 1.2 * _normalized_rank(widths)
+        if token_set & _LARGE:
+            measured += 1.3 * _normalized_rank(vols)
+        if token_set & _SMALL:
+            measured += 1.3 * (1.0 - _normalized_rank(vols))
+        if token_set & _LONG:
+            measured += 1.2 * _normalized_rank(elongation)
+        elif token_set & {"stick", "rod", "pen", "bar"}:
             scores += 1.2 * _normalized_rank(elongation)
+
+        # Shape priors alone should not turn a category into a size constraint.
         if token_set & {"round", "circular", "cylinder", "cylindrical", "ball", "sphere", "can"}:
             scores += 1.3 * roundness
         if token_set & {"cube", "block", "box", "brick", "square", "rectangular"}:
@@ -352,112 +522,62 @@ class OpenVocabGrounder:
             )
 
         # Unary global spatial descriptors (+X forward, +Y left, +Z up)
-        if token_set & {"left", "leftmost"}:
-            scores += 1.4 * _normalized_rank(centroids[:, 1])
-        if token_set & {"right", "rightmost"}:
-            scores += 1.4 * (1.0 - _normalized_rank(centroids[:, 1]))
-        if token_set & {"front", "frontmost", "near", "nearest", "closest"}:
+        if token_set & _LEFT:
+            measured += 1.4 * _normalized_rank(centroids[:, 1])
+        if token_set & _RIGHT:
+            measured += 1.4 * (1.0 - _normalized_rank(centroids[:, 1]))
+        # In "nearest the back", nearest only modifies the explicit direction.
+        if token_set & _FRONT or (token_set & _NEAR and token_set.isdisjoint(_DIRECTIONS)):
             dists = np.linalg.norm(centroids[:, :2], axis=1)
-            scores += 0.9 * (1.0 - _normalized_rank(centroids[:, 0])) + 0.6 * (
+            measured += 0.9 * (1.0 - _normalized_rank(centroids[:, 0])) + 0.6 * (
                 1.0 - _normalized_rank(dists)
             )
-        if token_set & {"back", "rear", "far", "farthest", "furthest"}:
+        if token_set & _BACK:
             dists = np.linalg.norm(centroids[:, :2], axis=1)
-            scores += 0.9 * _normalized_rank(centroids[:, 0]) + 0.6 * _normalized_rank(dists)
-        if token_set & {"top", "highest", "upper", "uppermost"}:
-            scores += 1.5 * _normalized_rank(centroids[:, 2])
-        if token_set & {"bottom", "lowest", "lower"}:
-            scores += 1.5 * (1.0 - _normalized_rank(centroids[:, 2]))
-        if token_set & {"center", "central", "middle"}:
+            measured += 0.9 * _normalized_rank(centroids[:, 0]) + 0.6 * _normalized_rank(dists)
+        if token_set & _TOP:
+            measured += 1.5 * _normalized_rank(centroids[:, 2])
+        if token_set & _BOTTOM:
+            measured += 1.5 * (1.0 - _normalized_rank(centroids[:, 2]))
+        if token_set & _CENTER:
             mean_xy = centroids[:, :2].mean(axis=0)
             d_mid = np.linalg.norm(centroids[:, :2] - mean_xy, axis=1)
-            scores += 1.3 * (1.0 - _normalized_rank(d_mid))
+            measured += 1.3 * (1.0 - _normalized_rank(d_mid))
 
-        return scores
+        return _Phrase(_noun_phrase(tokens), scores + measured, min(1.0, float(np.ptp(measured))))
+
+    @staticmethod
+    def _split_query(query: str) -> tuple[str | None, list[str]]:
+        text = " ".join(query.lower().split())
+        between = re.match(r"^(.*?)\bbetween\b(.+?)\band\b(.+)$", text)
+        if between:
+            return "between", [s.strip() for s in between.groups()]
+        for phrase, kind in _RELATION_PATTERNS:
+            relation = re.search(rf"\b{phrase}\b", text)
+            if relation and relation.end() < len(text):
+                return kind, [text[:relation.start()].strip(), text[relation.end():].strip()]
+        return None, [text]
+
+    @staticmethod
+    def _relation_scores(centroids: np.ndarray, kind: str, anchor: int) -> np.ndarray:
+        rel = centroids - centroids[anchor]
+        dist = np.linalg.norm(rel, axis=1)
+        if kind == "near":
+            return 2.0 * np.exp(-dist / 0.18)
+        if kind in ("above", "below"):
+            height = rel[:, 2] if kind == "above" else -rel[:, 2]
+            xy_dist = np.linalg.norm(rel[:, :2], axis=1)
+            return 1.8 * np.where(height > 0.01, 1.0, -0.5) + 0.8 * np.exp(-xy_dist / 0.08)
+        axis, sign = {
+            "left_of": (1, 1), "right_of": (1, -1), "front_of": (0, -1), "behind": (0, 1),
+        }[kind]
+        return 1.6 * np.where(sign * rel[:, axis] > 0.005, 1.0, -0.5) + 0.6 * np.exp(-dist / 0.25)
 
     def ground_by_attributes_and_relations(
         self, snapshot: SceneSnapshot, query: str
     ) -> list[tuple[PerceivedObject, float]]:
-        """Score and rank all PerceivedObjects using perceptual attributes & 3D relations."""
-        objects = snapshot.objects
-        if not objects:
-            return []
-
-        q_lower = query.lower().strip()
-        n = len(objects)
-        centroids = np.array([o.centroid for o in objects], dtype=np.float64)
-
-        # Handle "X between A and B"
-        m_between = re.search(r"^(.*?)\bbetween\b(.*?)\band\b(.*)$", q_lower)
-        if m_between:
-            subj_text, a_text, b_text = (
-                m_between.group(1).strip(),
-                m_between.group(2).strip(),
-                m_between.group(3).strip(),
-            )
-            scores = self._score_attributes_only(objects, subj_text) if subj_text else np.zeros(n)
-            idx_a = int(np.argmax(self._score_attributes_only(objects, a_text)))
-            idx_b = int(np.argmax(self._score_attributes_only(objects, b_text)))
-            if idx_a != idx_b:
-                mid = 0.5 * (centroids[idx_a] + centroids[idx_b])
-                d_mid = np.linalg.norm(centroids[:, :2] - mid[:2], axis=1)
-                scores += 2.0 * (1.0 - _normalized_rank(d_mid))
-                scores[idx_a] -= 1.5
-                scores[idx_b] -= 1.5
-            order = np.argsort(-scores)
-            return [(objects[int(i)], float(scores[int(i)])) for i in order]
-
-        # Handle binary spatial relations: "<subject> <relation> <anchor>"
-        for phrase, rel_kind in _RELATION_PATTERNS:
-            idx_pos = q_lower.find(phrase)
-            if idx_pos >= 0:
-                subj_text = q_lower[:idx_pos].strip()
-                anchor_text = q_lower[idx_pos + len(phrase) :].strip()
-                if anchor_text:
-                    anchor_scores = self._score_attributes_only(objects, anchor_text)
-                    anchor_idx = int(np.argmax(anchor_scores))
-                    anchor_p = centroids[anchor_idx]
-
-                    scores = (
-                        self._score_attributes_only(objects, subj_text)
-                        if subj_text
-                        else np.zeros(n)
-                    )
-                    rel = centroids - anchor_p[None, :]
-                    dist = np.linalg.norm(rel, axis=1)
-
-                    if rel_kind == "left_of":
-                        scores += 1.6 * np.where(rel[:, 1] > 0.005, 1.0, -0.5)
-                        scores += 0.6 * np.exp(-dist / 0.25)
-                    elif rel_kind == "right_of":
-                        scores += 1.6 * np.where(rel[:, 1] < -0.005, 1.0, -0.5)
-                        scores += 0.6 * np.exp(-dist / 0.25)
-                    elif rel_kind == "front_of":
-                        scores += 1.6 * np.where(rel[:, 0] < -0.005, 1.0, -0.5)
-                        scores += 0.6 * np.exp(-dist / 0.25)
-                    elif rel_kind == "behind":
-                        scores += 1.6 * np.where(rel[:, 0] > 0.005, 1.0, -0.5)
-                        scores += 0.6 * np.exp(-dist / 0.25)
-                    elif rel_kind == "above":
-                        xy_d = np.linalg.norm(rel[:, :2], axis=1)
-                        scores += 1.8 * np.where(rel[:, 2] > 0.01, 1.0, -0.5) + 0.8 * np.exp(
-                            -xy_d / 0.08
-                        )
-                    elif rel_kind == "below":
-                        xy_d = np.linalg.norm(rel[:, :2], axis=1)
-                        scores += 1.8 * np.where(rel[:, 2] < -0.01, 1.0, -0.5) + 0.8 * np.exp(
-                            -xy_d / 0.08
-                        )
-                    elif rel_kind == "near":
-                        scores += 2.0 * np.exp(-dist / 0.18)
-
-                    scores[anchor_idx] -= 2.5
-                    order = np.argsort(-scores)
-                    return [(objects[int(i)], float(scores[int(i)])) for i in order]
-
-        scores = self._score_attributes_only(objects, q_lower)
-        order = np.argsort(-scores)
-        return [(objects[int(i)], float(scores[int(i)])) for i in order]
+        """Rank using only perceptual attributes and 3D relations."""
+        return self.score_objects(snapshot, query)
 
     def score_objects(
         self,
@@ -467,25 +587,38 @@ class OpenVocabGrounder:
         rgb_frames: Sequence[CameraFrame] = (),
         wrist_pose: Transform | None = None,
     ) -> list[tuple[PerceivedObject, float]]:
-        """Rank PerceivedObjects combining optional VFM similarity with geometric grounding."""
-        ranked_attr = self.ground_by_attributes_and_relations(snapshot, query)
-        if not ranked_attr:
+        """Ground each noun phrase independently, then apply the 3D constraint."""
+        self._vfm_active = False
+        objects = snapshot.objects
+        if not objects:
             return []
 
-        attr_map = {obj.object_id: sc for obj, sc in ranked_attr}
-        attr_scores = np.array([attr_map[o.object_id] for o in snapshot.objects], dtype=np.float64)
+        kind, phrases = self._split_query(query)
+        parts = [self._score_phrase(objects, text) for text in phrases]
+        # An omitted subject ("left of the mug") or a bare superlative has no crop noun.
+        subjects = [part for part in parts if part.noun]
+        if self.enable_vfm and self.vfm_weight and rgb_frames and subjects:
+            nouns = [part.noun for part in subjects]
+            visual = self._vfm_scores(objects, nouns, rgb_frames, wrist_pose)
+            if visual is not None:
+                for part, column in zip(subjects, visual.T, strict=True):
+                    part.fuse(column, self.vfm_weight, relational=kind is not None)
 
-        vfm_scores = self._vfm_scores(
-            snapshot.objects, query, rgb_frames=rgb_frames, wrist_pose=wrist_pose
-        )
-        if vfm_scores is None:
-            return ranked_attr
-
-        v_norm = _normalized_rank(vfm_scores)
-        a_norm = _normalized_rank(attr_scores)
-        fused = self.vfm_weight * v_norm + (1.0 - self.vfm_weight) * a_norm
-        order = np.argsort(-fused)
-        return [(snapshot.objects[int(i)], float(fused[int(i)])) for i in order]
+        scores = parts[0].scores
+        if kind:
+            centroids = np.array([o.centroid for o in objects], dtype=np.float64)
+            anchor = int(np.argmax(parts[1].scores))
+            if kind == "between":
+                other = int(np.argmax(parts[2].scores))
+                if anchor != other:
+                    mid = 0.5 * (centroids[anchor] + centroids[other])
+                    d_mid = np.linalg.norm(centroids[:, :2] - mid[:2], axis=1)
+                    scores += 2.0 * (1.0 - _normalized_rank(d_mid))
+                    scores[[anchor, other]] -= 1.5
+            else:
+                scores += self._relation_scores(centroids, kind, anchor)
+                scores[anchor] = scores.min() - 1.0
+        return [(objects[i], float(scores[i])) for i in np.argsort(-scores, kind="stable")]
 
     def ground(
         self,

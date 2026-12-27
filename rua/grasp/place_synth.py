@@ -9,6 +9,7 @@ shelf detection + ceiling-clearance auditing, and ceiling-aware preplace/retreat
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -31,6 +32,7 @@ from rua.types import (
 )
 
 UP = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+UPRIGHT_YAW_COUNT = 12
 
 
 def _object_frame(obj: PerceivedObject) -> Transform:
@@ -39,6 +41,23 @@ def _object_frame(obj: PerceivedObject) -> Transform:
     if np.linalg.det(R) < 0.0:
         R[:, 2] *= -1.0
     return Transform(obj.obb_center.copy(), R)
+
+
+def _supported_points(geometry: PerceivedObject, frame: Transform) -> np.ndarray:
+    """Include the inferred lower face when depth shows only part of the object."""
+    points = geometry.points
+    if geometry.bbox_min[2] < points[:, 2].min():
+        base = points.copy()
+        base[:, 2] = geometry.bbox_min[2]
+        points = np.vstack((points, base))
+    return (points - frame.p) @ frame.R
+
+
+def _placement_obstacles(obj: PerceivedObject, snapshot: SceneSnapshot) -> np.ndarray:
+    points = extract_env_points(obj, snapshot)
+    if len(points) < len(snapshot.obstacle_points):
+        points = np.vstack((points, snapshot.obstacle_points))
+    return points
 
 
 def _rot_align(u_from: np.ndarray, u_to: np.ndarray) -> np.ndarray:
@@ -332,7 +351,17 @@ class PlaceSynthesizer:
             geometry = _grasp_geometry(obj, table_z)
             top = geometry.points[geometry.points[:, 2] >= geometry.bbox_max[2] - 0.006]
             span = geometry.bbox_max[:2] - geometry.bbox_min[:2]
-            if len(top) >= 4 and np.all(np.ptp(top[:, :2], axis=0) >= 0.7 * span):
+            broad_cap = len(top) >= 4 and np.all(np.ptp(top[:, :2], axis=0) >= 0.7 * span)
+            # A top-only depth patch puts the sensed OBB centre above the
+            # fingers. Use the same inferred base as the downward grasp so
+            # transferring that patch does not put the TCP below the table.
+            approach = R_g @ T_rel_tcp.R @ a_loc
+            hidden_base = (
+                geometry.bbox_min[2] == table_z
+                and geometry.points[:, 2].min() > table_z + 0.5 * geometry.height_m
+                and approach @ support_normal < -math.cos(0.04)
+            )
+            if (broad_cap or hidden_base) and approach @ support_normal <= 0.30:
                 below = float(T_obj_grasp.p[2] - geometry.bbox_min[2])
                 for yaw in yaws:
                     R = rodrigues(support_normal, yaw) @ R_g
@@ -483,6 +512,7 @@ class PlaceSynthesizer:
         release_clearance_m: float,
         preplace_height_m: float,
         retreat_dist_m: float,
+        max_candidates: int = UPRIGHT_YAW_COUNT,
     ) -> list[PlaceCandidate]:
         T_obj_g = _object_frame(obj)
         T_rel_tcp = T_obj_g.inv() @ grasp.pose
@@ -495,37 +525,118 @@ class PlaceSynthesizer:
         )
         local_pts = (obj.points - T_obj_g.p[None, :]) @ T_obj_g.R
 
-        orients = self._stable_orientations(
-            obj, T_obj_g, T_rel_tcp, support_n, hand, target_yaw=target_yaw,
-            table_z=float(snapshot.table_z_m),
+        # Rank resting faces once. Mixing their yaws before truncation can
+        # crowd out useful wrist angles with duplicate cap and OBB poses.
+        faces = self._stable_orientations(
+            obj, T_obj_g, T_rel_tcp, support_n, hand,
+            target_yaw=0.0 if target_yaw is None else target_yaw, table_z=support_z,
         )
+        # An explicit yaw is already included in each face's orientation.
+        turns = [np.eye(3)]
+        if target_yaw is None:
+            turns = [
+                rodrigues(support_n, math.tau * i / UPRIGHT_YAW_COUNT)
+                for i in range(UPRIGHT_YAW_COUNT)
+            ]
         out: list[PlaceCandidate] = []
-        for R_place, z_below, _, stability, rot_ang in orients:
+        seen = []
+        for R_base, z_below, _, stability, angle in faces:
+            if any(np.linalg.norm(R_base - prev) < 1e-6 for prev in seen):
+                continue
+            seen.append(R_base)
             p_place = np.array(
                 [xy[0], xy[1], support_z + z_below + release_clearance_m],
                 dtype=np.float64,
             )
-            clear = self._object_clearance_at(local_pts, p_place, R_place, env_pts, support_z)
-            if clear < self.collision_margin_m:
+            for turn in turns:
+                R_place = turn @ R_base
+                clear = self._object_clearance_at(local_pts, p_place, R_place, env_pts, support_z)
+                if clear < self.collision_margin_m:
+                    continue
+                rot_ang = angle if target_yaw is not None else float(
+                    np.linalg.norm(rot_to_rotvec(T_obj_g.R.T @ R_place))
+                )
+                score = 0.55 * stability + 0.30 * min(1.0, clear / 0.05) + 0.15 * math.exp(-rot_ang)
+                cand = self._build_place_candidate(
+                    p_obj_place=p_place,
+                    R_obj_place=R_place,
+                    T_obj_grasp=T_obj_g,
+                    grasp=grasp,
+                    hand=hand,
+                    env_pts=env_pts,
+                    support_z_m=support_z,
+                    table_z_m=support_z,
+                    mode="upright",
+                    clearance_m=clear,
+                    score=score,
+                    preplace_height_m=preplace_height_m,
+                    retreat_dist_m=retreat_dist_m,
+                )
+                if cand is not None:
+                    out.append(cand)
+            if len(out) >= max_candidates:
+                break
+        return out
+
+    def tilted_upright(
+        self,
+        obj: PerceivedObject,
+        grasp: GraspCandidate,
+        snapshot: SceneSnapshot,
+        hand: HandSpec,
+        places: Sequence[PlaceCandidate],
+        *,
+        base_xy: np.ndarray | Sequence[float] = (0.0, 0.0),
+    ) -> list[PlaceCandidate]:
+        """Try radial wrist lean after vertical IK fails, keeping the grasp rigid."""
+        if not places:
+            return []
+        frame = _object_frame(obj)
+        relative_tcp = frame.inv() @ grasp.pose
+        local = _supported_points(_grasp_geometry(obj, snapshot.table_z_m), frame)
+        env = _placement_obstacles(obj, snapshot)
+        axes = np.eye(3)[:, [2, 0, 1]]  # vertical descent and withdrawal
+        obstacles = env @ axes
+        margin = self.collision_margin_m
+        out = []
+        for place in places:
+            approach = place.tcp_pose.R @ hand.approach_axis
+            if place.mode != "upright" or approach[2] > -math.cos(0.04):
                 continue
-            score = 0.55 * stability + 0.30 * min(1.0, clear / 0.05) + 0.15 * math.exp(-rot_ang)
-            cand = self._build_place_candidate(
-                p_obj_place=p_place,
-                R_obj_place=R_place,
-                T_obj_grasp=T_obj_g,
-                grasp=grasp,
-                hand=hand,
-                env_pts=env_pts,
-                support_z_m=support_z,
-                table_z_m=float(snapshot.table_z_m),
-                mode="upright",
-                clearance_m=clear,
-                score=score,
-                preplace_height_m=preplace_height_m,
-                retreat_dist_m=retreat_dist_m,
-            )
-            if cand is not None:
-                out.append(cand)
+            before = place.preplace_pose.p - place.tcp_pose.p
+            after = place.retreat_pose.p - place.tcp_pose.p
+            if min(before[2], after[2]) <= 0 or np.linalg.norm([before[:2], after[:2]]) > 1e-6:
+                continue  # a low ceiling calls for the original lateral plan
+            pose = place.object_pose
+            dx, dy = pose.p[:2] - base_xy
+            if math.hypot(dx, dy) < 1e-6:
+                continue
+            tangent = np.array([-dy, dx, 0.0])
+            bottom = float(np.min(local @ pose.R[2]))
+            for angle in (math.radians(12), -math.radians(12)):
+                rot = rodrigues(tangent, angle) @ pose.R
+                rotated = local @ rot.T
+                lo, hi = rotated.min(axis=0), rotated.max(axis=0)
+                pos = pose.p.copy()
+                # Preserve the release gap at the lowest edge after tilting.
+                pos[2] += max(0., bottom - lo[2], place.support_z_m + margin - pos[2] - lo[2])
+                goal = Transform(pos, rot)
+                tcp = goal @ relative_tcp
+                boxes = _hand_boxes(tcp, hand)
+                if any(c[2] - np.abs(h[2]).sum() < place.support_z_m + 0.002 for c, h in boxes):
+                    continue
+                if not _sweep_clear(obstacles, axes, max(before[2], after[2]), boxes, margin):
+                    continue
+                payload = (pos + (lo + hi) / 2, np.diag((hi - lo) / 2))
+                above = obstacles[obstacles[:, 0] > place.support_z_m + 0.006]
+                if not _sweep_clear(above, axes, before[2], [payload], margin):
+                    continue
+                clear = self._object_clearance_at(local, pos, rot, env, place.support_z_m)
+                out.append(replace(
+                    place, object_pose=goal, tcp_pose=tcp, clearance_m=clear,
+                    preplace_pose=Transform(tcp.p + before, tcp.R),
+                    retreat_pose=Transform(tcp.p + after, tcp.R),
+                ))
         return out
 
     def _synth_stack(
@@ -1062,11 +1173,7 @@ class PlaceSynthesizer:
         orients = self._stable_orientations(obj, T_obj_g, T_rel_tcp, UP, hand, target_yaw=0.0)
         geometry = _grasp_geometry(obj, float(snapshot.table_z_m))
         bottom = float(geometry.bbox_min[2])
-        local_pts = (geometry.points - T_obj_g.p) @ T_obj_g.R
-        if bottom < geometry.points[:, 2].min():
-            base = geometry.points.copy()
-            base[:, 2] = bottom
-            local_pts = np.vstack((local_pts, (base - T_obj_g.p) @ T_obj_g.R))
+        local_pts = _supported_points(geometry, T_obj_g)
         original = (T_obj_g.R, T_obj_g.p[2] - bottom, geometry.height_m, 0.8, 0.0)
         orients.insert(0, original)
         a_local = hand_local_basis(hand)[:, 0]
@@ -1246,13 +1353,14 @@ class PlaceSynthesizer:
         release_clearance_m: float = 0.004,
         preplace_height_m: float = 0.08,
         retreat_dist_m: float = 0.08,
-        max_candidates: int = 8,
+        max_candidates: int | None = None,
     ) -> list[PlaceCandidate]:
-        """Synthesize stable collision-free placement candidates for the requested mode."""
+        """Return ranked placements, defaulting to 12 upright poses or 8 for other modes."""
         m = mode.strip().lower()
-        env_pts = extract_env_points(obj, snapshot)
-        if len(env_pts) < len(snapshot.obstacle_points):
-            env_pts = np.vstack((env_pts, snapshot.obstacle_points))
+        if max_candidates is None:
+            max_candidates = UPRIGHT_YAW_COUNT if m == "upright" else 8
+        max_candidates = max(1, int(max_candidates))
+        env_pts = _placement_obstacles(obj, snapshot)
         txy = (
             None
             if target_xy is None
@@ -1282,6 +1390,7 @@ class PlaceSynthesizer:
                 release_clearance_m,
                 preplace_height_m,
                 retreat_dist_m,
+                max_candidates,
             )
         elif m == "stack":
             cands = self._synth_stack(
@@ -1347,4 +1456,4 @@ class PlaceSynthesizer:
             )
 
         cands.sort(key=lambda c: -c.score)
-        return cands[: max(1, int(max_candidates))]
+        return cands[:max_candidates]

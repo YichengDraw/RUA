@@ -13,6 +13,7 @@ from rua.types import (
     JointSpec,
     LinkCapsule,
     PerceivedObject,
+    PlannedTrajectory,
     RobotMorphology,
     SceneSnapshot,
     Transform,
@@ -260,6 +261,175 @@ def test_drawer_multiple_yaws_and_hand_layouts(jaw, yaw):
     assert hal.width == pytest.approx(0.08)
     if not jaw:
         assert all(q[6] == -q[7] for q in hal.commands)
+
+
+def test_inward_drawer_selects_a_full_stroke_before_grasping(monkeypatch):
+    hal = MockHAL("drawer", swivel=True)
+    hal.progress = .196
+    hal.handle = Transform(hal._at(hal.progress)[:3], np.column_stack((Y, Z, X)))
+    hand = replace(_robot().hand, open_ctrl=np.array([.08]), closed_ctrl=np.zeros(1))
+    hal.chain = KinematicChain(replace(_robot(), hand=hand))
+    controller = ArticulationController(hal.chain, hal.chain.morphology)
+    controller._panel = hal.handle, .045, Z
+    solve = hal.chain.inverse_kinematics
+    checked, executed = {}, []
+
+    def limited_ik(pose, seed, **kwargs):
+        angle = round(_angle_deg(pose.R[:, 2], X))
+        if kwargs["rot_weight"] == .02 and not hal.held:
+            bar = hal.handle.p + .05 * hand.pad_depth_m * pose.R[:, 2]
+            distance = round(1000 * (pose.p - bar) @ X)
+            checked.setdefault(angle, set()).add(distance)
+            # The first three grasps reach the bar and the endpoint, but the
+            # elbow cannot cross the third waypoint on any of those branches.
+            if angle != 25 and distance == 135:
+                return seed, .005, 0., False
+        if hal.held:
+            executed.append((angle, kwargs["rot_weight"]))
+        q, dp, dr, ok = solve(pose, seed, **kwargs)
+        # Past mid-stroke the wrist needs another 20 degrees of pitch. The
+        # Cartesian wrist can yield that angle without changing TCP position.
+        if pose.p[0] > hal.handle.p[0] + .09 and q[4] < np.pi / 4:
+            dr = np.pi / 4 - q[4]
+            q[4] = np.pi / 4
+            return q, dp, dr, False
+        return q, dp, dr, ok
+
+    monkeypatch.setattr(hal.chain, "inverse_kinematics", limited_ik)
+    trace = controller.execute(hal, hal.handle, mode="prismatic", initial_direction_hint=X,
+                               enable_screw_id=False)
+    assert trace.success and trace.regrasps == 0 and len(hal.grasp_positions) == 1
+    assert all(135 in checked[angle] for angle in (35, 45, 55))
+    assert checked[25] == {45, 90, 135, 180}
+    assert all(weight == .02 for _, weight in executed)
+    assert executed[0][0] == 25 and 25 < executed[-1][0] < 45
+    assert hal.grasp_positions[0] - hal.progress == pytest.approx(.180, abs=.001)
+
+
+@pytest.mark.parametrize("opening,failure,reason", [
+    (.196, "approach_blocked", "target_reached"),
+    (.155, "unreachable_pose", "end_stop"),
+])
+def test_inward_closed_jaw_push_excludes_free_travel(monkeypatch, opening, failure, reason):
+    class FrontContact(MockHAL):
+        def step(self, action, *, mode="joint_pos"):
+            self.commands.append(action.copy())
+            self.arm, self.width = action[:6].copy(), action[6]
+            # A compact jaw bears on the near face without ever holding the bar.
+            face = self._at(self.progress)[0] - .012
+            if self.width < .001 and self.arm[0] > face:
+                self.progress = max(0., self.progress - (self.arm[0] - face))
+                self.arm[0] = self._at(self.progress)[0] - .012
+            return self.observe()
+
+    class NarrowTransit:
+        def plan(self, start, goal, **kwargs):
+            return PlannedTrajectory(np.stack([start, goal]), 0., 0., "direct", hal.width < .001)
+
+    hal = FrontContact("drawer")
+    hal.progress = opening
+    hal.arm = hal._at(opening)
+    hal.handle = Transform(hal.arm[:3].copy(), hal.handle.R)
+    hal.arm[0] -= .10
+    controller = ArticulationController(hal.chain, hal.chain.morphology, NarrowTransit())
+    solve = hal.chain.inverse_kinematics
+    starts = []
+
+    def compact_ik(pose, seed, **kwargs):
+        if failure == "unreachable_pose" and hal.width > .001:
+            return seed, .005, 0., False
+        if kwargs["rot_weight"] == .05:
+            assert hal.width < .001 and kwargs["restarts"] == 4
+            starts.append(pose.p)
+        return solve(pose, seed, **kwargs)
+
+    monkeypatch.setattr(hal.chain, "inverse_kinematics", compact_ik)
+    trace = controller.execute(hal, hal.handle, mode="prismatic", initial_direction_hint=X)
+    assert starts
+    np.testing.assert_allclose(starts[0], hal.handle.p - .040 * X)
+    assert trace.reason == reason and trace.success == (reason == "target_reached")
+    assert trace.regrasps == 0 and trace.steps == len(hal.commands)
+    assert trace.displacement_achieved == pytest.approx(opening - hal.progress, abs=.0002)
+    assert hal.progress == pytest.approx(max(0., opening - .180), abs=.0002)
+    assert all(action[6] == 0. for action in hal.commands[1:-1])
+    assert hal.width == pytest.approx(.08)
+
+
+@pytest.mark.parametrize("failure,opening,identified,budget,reason", [
+    ("slip", .196, True, 160, "target_reached"),
+    ("slip", .196, False, 160, "target_reached"),
+    ("stall", .196, True, 160, "target_reached"),
+    ("slip", .155, True, 160, "end_stop"),
+    ("slip", .196, True, 22, "max_steps"),
+])
+def test_inward_push_resumes_after_partial_grasp(failure, opening, identified, budget, reason):
+    class PartialSlide(MockHAL):
+        def step(self, action, *, mode="joint_pos"):
+            self.commands.append(action.copy())
+            self.width = action[6]
+            if self.width > .035:
+                self.held = False
+            if self.held and opening - self.progress >= .048 - .0001:
+                if failure == "slip":
+                    self.held = False
+                    self.width = 0.
+                else:
+                    self.width = .024
+                    return self.observe()
+            self.arm = action[:6].copy()
+            if self.held:
+                self.progress = self._project(self.arm[:3])
+                self.width = .024
+            elif action[6] == 0.:
+                # The compact pads push on the near face, 12 mm from the centre.
+                face = self._at(self.progress)[0] - .012
+                if self.arm[0] > face:
+                    self.progress = max(0., self.progress - (self.arm[0] - face))
+                    self.arm[0] = self._at(self.progress)[0] - .012
+            return self.observe()
+
+    class BlockedRegrasp:
+        def plan(self, start, goal, **kwargs):
+            return PlannedTrajectory(np.stack([start, goal]), 0., 0., "blocked", False)
+
+    hal = PartialSlide("drawer")
+    hal.progress, hal.arm, hal.width, hal.held = opening, hal._at(opening), .024, True
+    handle = hal.chain.forward_kinematics(hal.arm)[0]
+    controller = ArticulationController(hal.chain, hal.chain.morphology, BlockedRegrasp())
+    prior = ScrewAxisIdentifier.fit([handle], probe_direction=X) if identified else None
+    commands = controller.commands(
+        hal, handle, target_displacement=.180, mode="auto", initial_direction_hint=X,
+        handle_width_m=.024, approach_and_grasp=False, enable_screw_id=identified,
+        enable_compliance=True, max_steps=budget, release_after=True, prior=prior, speed=.8,
+    )
+    with pytest.raises(StopIteration) as done:
+        action = next(commands)
+        while True:
+            action = commands.send(hal.step(action))
+    trace = done.value.value
+    assert trace.reason == reason and trace.success == (reason == "target_reached")
+    assert trace.regrasps == (failure == "slip")
+    assert trace.steps == len(hal.commands) <= budget
+    assert hal.width == pytest.approx(.08)
+    assert trace.target_displacement == pytest.approx(.180)
+    first_closed = next(cmd for cmd in hal.commands if cmd[6] == 0.)
+    assert first_closed[0] == pytest.approx(handle.p[0] + .048 - .040, abs=.0001)
+    assert trace.displacement_achieved == pytest.approx(opening - hal.progress, abs=.0002)
+    if reason == "max_steps":
+        assert trace.steps == budget and .048 - .0001 <= trace.displacement_achieved < .180
+    else:
+        assert hal.progress == pytest.approx(max(0., opening - .180), abs=.0002)
+
+
+def test_inward_loaded_stop_near_closed_does_not_reopen_or_reapproach():
+    hal = MockHAL("drawer")
+    hal.progress, hal.arm = .155, hal._at(.155)
+    hal.handle = hal.chain.forward_kinematics(hal.arm)[0]
+    hal.held, hal.width = True, .024
+    trace = _run(hal, initial_direction_hint=X, mode="prismatic", approach_and_grasp=False)
+    assert not trace.success and trace.reason == "end_stop"
+    assert trace.displacement_achieved == pytest.approx(.155, abs=.0002)
+    assert hal.progress == 0. and "front_contact" not in trace.timings_ms
 
 
 @pytest.mark.parametrize("kind", ["left", "right", "flap", "valve"])

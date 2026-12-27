@@ -111,10 +111,21 @@ def _run_mujoco(engine, row, max_steps):
     target_xy = np.add(center, PAD_OFFSETS[scene])
     row.update(goal_source="table_relative_pad", requested_xy_m=target_xy.tolist())
     if scene == TOOL:
-        row.update(tool_query="yellow", object_query="red", stroke_m=0.20)
+        # Cover the pad distance and scene jitter with up to three sweeps.
+        row.update(tool_query="yellow", object_query="red", stroke_m=0.24, max_strokes=3)
+        if engine.morphology.metadata.get("tendon_driven", False):
+            pad_to_tcp = engine._pad_to_tcp()
+            row.update(pad_to_tcp=pad_to_tcp.as_matrix().tolist(), grip="full_tendon_closure")
+            controller = PlanarPushingController(engine.chain, engine.morphology)
+            return controller.push_to_goal(
+                engine.hal, engine.perceiver, lambda s: engine._select_object(s, "red"),
+                target_xy, mode="tool_pull", hook_selector=lambda s: engine._select_object(s, "yellow"),
+                pad_to_tcp=pad_to_tcp, stroke_m=row["stroke_m"], max_strokes=row["max_strokes"],
+                pos_tol_m=0.04, max_steps=max_steps,
+            )
         return engine.use_tool(
             "yellow", "red", target_xy, mode="tool_pull",
-            stroke_m=row["stroke_m"], max_steps=max_steps,
+            stroke_m=row["stroke_m"], max_strokes=row["max_strokes"], max_steps=max_steps,
         )
     closed_loop = row["method"] == "rua_closed_loop"
     row.update(object_query="blue", closed_loop=closed_loop, target_yaw_rad=0.0)
@@ -150,22 +161,33 @@ def _run_native(engine, row, goal_xyz, max_steps):
         row.update(object_query="long peg", goal_source="vertical")
         return engine.upright_object("long peg", max_steps=max_steps)
     if task == "PullCubeTool-v1":
-        # There is no target pad. Ask for a point in the native reach region
-        # (within 0.60 m of the base), specified in robot base coordinates.
-        target_xy = engine.morphology.base_pose.apply([0.45, 0.0, 0.0])[:2]
+        # Pull along the observed lane. Crossing the reach line ends the
+        # pull even if the block coasts past it between observations.
+        def target_xy(xy):
+            row.setdefault("requested_xy_m", [-0.20, float(xy[1])])
+            return np.array([min(-0.20, xy[0]), xy[1]])
+
         row.update(
             tool_query="red",
             object_query="blue",
-            goal_source="base_relative_reach",
-            requested_xy_m=target_xy.tolist(),
+            goal_source="observed_lane_to_reach_line",
+            hook_max_x_m=0.15,
+            max_step_rad=0.48,
+            max_strokes=3,
+            stroke_m=0.30,
         )
-        engine.max_step_rad = 0.25
-        return engine.use_tool(
-            "red",
-            "blue",
+        controller = PlanarPushingController(engine.chain, engine.morphology, row["max_step_rad"])
+        return controller.push_to_goal(
+            engine.hal,
+            engine.perceiver,
+            lambda s: engine._select_object(s, "blue"),
             target_xy,
             mode="tool_pull",
-            stroke_m=0.19,
+            hook_selector=lambda s: engine._select_object(s, "red"),
+            hook_max_x_m=row["hook_max_x_m"],
+            stroke_m=row["stroke_m"],
+            max_strokes=row["max_strokes"],
+            pos_tol_m=0.04,
             max_steps=max_steps,
         )
     if goal_xyz is None:
@@ -173,9 +195,9 @@ def _run_native(engine, row, goal_xyz, max_steps):
     target_xy = np.asarray(goal_xyz)[:2]
     row.update(goal_source="task_goal_xyz", requested_xy_m=target_xy.tolist())
     if task == "PokeCube-v1":
-        row.update(tool_query="blue", object_query="red", max_strokes=1)
+        row.update(tool_query="blue", object_query="red", max_strokes=2)
         engine.max_step_rad = 0.28
-        # Cover the measured gap in one poke, including the follow-through.
+        # Use the whole measured gap first, then allow one observed correction.
         return engine.use_tool(
             "blue",
             "red",
@@ -186,24 +208,32 @@ def _run_native(engine, row, goal_xyz, max_steps):
             max_steps=max_steps,
         )
     if task == "PushT-v1":
-        # The stem points along local +Y, rotated by the fixed -60 degrees.
+        # In the public goal frame the stem points along +Y, rotated by -60°.
+        # The two rectangles have areas in the ratio 4:3. The published goal
+        # origin is 37.5 mm from the bar centre, while the controller tracks
+        # the area centroid, 3/7 of the 100 mm between rectangle centres.
         stick = ToolFrameAdapter.from_stick_morphology(
             engine.morphology, tip_radius_m=0.008
         )
         target_yaw = np.pi / 6
+        stem = np.array([np.cos(target_yaw), np.sin(target_yaw)])
+        centroid_xy = target_xy + (0.100 * 3 / 7 - 0.0375) * stem
         row.update(
-            object_query="red", tool="panda_stick", target_yaw_rad=target_yaw, max_strokes=8
+            object_query="red", tool="panda_stick", target_yaw_rad=target_yaw, max_strokes=14,
+            stroke_m=0.11,
+            task_goal_xy_m=target_xy.tolist(), requested_xy_m=centroid_xy.tolist(),
         )
-        controller = PlanarPushingController(engine.chain, engine.morphology)
+        controller = PlanarPushingController(engine.chain, engine.morphology, max_step_rad=0.38)
         return controller.push_to_goal(
             engine.hal,
             engine.perceiver,
             lambda scene: engine._select_object(scene, "red"),
-            target_xy,
+            centroid_xy,
             target_yaw=target_yaw,
             tool_spec=stick,
             pos_tol_m=0.006,
             yaw_tol_rad=0.075,
+            stroke_m=row["stroke_m"],
             max_strokes=row["max_strokes"],
             max_steps=max_steps,
         )

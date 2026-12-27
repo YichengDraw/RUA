@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from itertools import islice
 from time import perf_counter
 
@@ -16,6 +17,7 @@ from .spiral_search import (
     SpiralSearchPolicy,
     chamfer_tilt_rotation,
     orthonormal_basis,
+    refine_socket_entry_from_hand_camera,
 )
 
 
@@ -26,8 +28,23 @@ class _Stopped(Exception):
 STANDOFF_M = 0.045
 GUARDED_DISTANCE_M = 0.015
 JAW_SPREAD_LIMIT_M = 0.0025
+TENDON_SPREAD_LIMIT_M = 0.005
+TENDON_GRACE_TICKS = 3
+MAX_RIM_ERROR_M = 0.015
+MAX_CAPTURE_DRIFT_M = 0.010
 SEATING_STEP_M = 0.0035
+SIDE_SEATING_STEP_M = 0.006
 RELEASE_TICKS = 5 + 3 + 10
+
+
+@dataclass(frozen=True)
+class SocketEntryPose(Transform):
+    """TCP pose at contact and the RGB-D opening used to compute that pose."""
+
+    socket_center: np.ndarray
+    paired_slots: bool | None = None
+    # Optional joint-position command span for free rotary alignment only.
+    transit_step_rad: float | None = None
 
 
 def _mating_ik(chain, target, q, tcp_local, *, restarts=0):
@@ -88,6 +105,7 @@ class _Servo:
         n: np.ndarray,
         max_step: float,
         max_steps: int,
+        transit_step_rad: float | None = None,
     ) -> None:
         self.hal, self.chain, self.n = hal, chain, n
         self.arm, self.fingers, self.closed, self.opened = _joint_layout(hal, morphology)
@@ -97,6 +115,12 @@ class _Servo:
         self.obs = hal.observe()
         rates = np.array([j.max_velocity for j in morphology.arm_joints])
         self.limits = np.minimum(max_step, rates / self.obs.control_hz)
+        self.transit_limits = self.limits
+        if transit_step_rad is not None:
+            if not np.isfinite(transit_step_rad) or transit_step_rad <= 0:
+                raise ValueError("transit_step_rad must be finite and positive")
+            rotary = [j.joint_type != "prismatic" for j in morphology.arm_joints]
+            self.transit_limits = np.where(rotary, transit_step_rad, self.limits)
         self.q = self.obs.q[self.arm]
         # Keep the held tool's reference fixed when the fingers subsequently open.
         widths = self.obs.gripper_width_m
@@ -106,8 +130,13 @@ class _Servo:
         self.free_effort = None
         hand = morphology.hand
         self.min_gap = hand.min_aperture_m + 0.002
-        self.holding = widths is not None and self.min_gap < widths[0] < hand.max_aperture_m - 0.002
+        self.max_gap = hand.max_aperture_m - 0.002
+        self.holding = widths is not None and self.min_gap < widths[0] < self.max_gap
         self.held_gap = float(widths[0]) if self.holding else 0.0
+        self.tendon = morphology.metadata.get("tendon_driven", False)
+        self.spread_ticks = 0
+        self.last_flex_tick = None
+        self.seating = False
 
     def jaw_spread(self) -> float:
         """A peg levering the jaws apart can let the wrist descend above a blocked rim."""
@@ -141,17 +170,34 @@ class _Servo:
                 self.effort = float(np.linalg.norm(load - self.free_effort))
         self.max_effort = max(self.max_effort, proxy)
         width = self.obs.gripper_width_m
-        if self.holding and width is not None:
-            if width[0] <= self.min_gap:
-                raise _Stopped("lost_grasp")
-            # A single levered stroke can change the tip-to-wrist transform,
-            # even if the fingers close again during a subsequent servo hold.
-            if self.jaw_spread() > JAW_SPREAD_LIMIT_M:
+        if not self.holding or width is None:
+            self.spread_ticks = 0
+            return
+        if width[0] <= self.min_gap:
+            raise _Stopped("lost_grasp")
+        # Tendon jaws can spring apart for a few ticks at the rim. Count
+        # consecutive loaded samples, including holds within a guarded move.
+        spread = self.jaw_spread()
+        if self.tendon:
+            spread = round(spread, 6)
+            self.spread_ticks = self.spread_ticks + 1 if spread > JAW_SPREAD_LIMIT_M else 0
+            if (spread > TENDON_SPREAD_LIMIT_M or width[0] >= self.max_gap
+                    or self.spread_ticks > TENDON_GRACE_TICKS):
                 raise _Stopped("jaw_spread")
+            if self.spread_ticks:
+                # A hold inside move() can hide a transient change in grasp.
+                # Once captured, even one such tick invalidates wrist depth.
+                if self.seating:
+                    raise _Stopped("slip_off_rim")
+                self.last_flex_tick = self.steps
+            elif self.obs_step < -0.0003 and self.cmd_step < 0:
+                self.last_flex_tick = None
+        elif spread > JAW_SPREAD_LIMIT_M:
+            raise _Stopped("jaw_spread")
 
-    def limited(self, goal: np.ndarray) -> np.ndarray:
+    def limited(self, goal: np.ndarray, limits: np.ndarray) -> np.ndarray:
         delta = goal - self.q
-        scale = max(1., float(np.max(np.abs(delta) / self.limits)))
+        scale = max(1., float(np.max(np.abs(delta) / limits)))
         return self.q + delta / scale
 
     def align(self, standoff: Transform) -> None:
@@ -160,7 +206,7 @@ class _Servo:
             raise _Stopped("ik_unreachable")
         for _ in range(20):
             prev = self.pose.p
-            self.step(self.limited(goal), self.closed)
+            self.step(self.limited(goal, self.transit_limits), self.closed)
             distance = np.linalg.norm(self.pose.p - standoff.p)
             angle = np.linalg.norm(rot_to_rotvec(self.pose.R @ standoff.R.T))
             if distance < 0.0003 and angle < 0.01:
@@ -179,14 +225,59 @@ class _Servo:
         if self.holding and self.obs.gripper_width_m is not None:
             self.held_gap = min(self.held_gap, float(self.obs.gripper_width_m[0]))
 
+    def refine_entry(self, entry: Transform) -> np.ndarray:
+        """Reobserve after each lateral move, keeping the original axial reference."""
+        # Project the original hole onto the TCP plane. Moving both by the
+        # same correction preserves the full off-centre grasp transform.
+        reference, paired = entry.p, None
+        if isinstance(entry, SocketEntryPose):
+            tip = entry.socket_center - entry.p
+            reference = entry.socket_center - (tip @ self.n) * self.n
+            paired = entry.paired_slots
+        target = None
+        for _ in range(2):
+            frame = next((c for c in self.obs.cameras if c.frame == "wrist"
+                          or c.name in ("hand_camera", "wrist_camera", "wrist")), None)
+            if frame is None:
+                break
+            wrist = None
+            if frame.frame == "wrist":
+                # Wrist and fingertip TCP can differ in position and rotation.
+                link = self.chain.forward_kinematics(self.q)[1][-1]
+                mount = self.chain.morphology.metadata.get("wrist_transform")
+                if mount is not None and not isinstance(mount, Transform):
+                    mount = Transform.from_matrix(mount)
+                wrist = link if mount is None else link @ mount
+            # Always project against the initial estimate. A static image
+            # must not accumulate the same correction over several ticks.
+            measured = refine_socket_entry_from_hand_camera(
+                frame, reference, self.n, wrist_pose=wrist, paired_slots=paired,
+            )
+            if measured is not None:
+                target = entry.p + (measured - reference)
+            if target is None:
+                break
+            standoff = target - STANDOFF_M * self.n
+            if np.linalg.norm(self.pose.p - standoff) < 0.0003:
+                break
+            self.move(standoff, entry.R, transit=True)
+        return entry.p if target is None else target
+
     def move(
-        self, p: np.ndarray, R: np.ndarray, *, opened: bool = False, guarded: bool = False
+        self, p: np.ndarray, R: np.ndarray, *, opened: bool = False, guarded: bool = False,
+        transit: bool = False,
     ) -> None:
-        """Issue one rate-limited command and confirm a possible axial stall."""
+        """Move to a visual correction or issue one rate-limited contact probe."""
         goal = _mating_ik(self.chain, Transform(p + self.bias, R), self.q, self.tcp)
         if goal is None:
             raise _Stopped("ik_unreachable")
-        goal = self.limited(goal)
+        if transit:
+            # One wrist measurement can require multiple bounded joint steps.
+            ticks = int(np.ceil(np.max(abs(goal - self.q) / self.transit_limits)))
+            for _ in range(ticks):
+                self.step(self.limited(goal, self.transit_limits), self.closed)
+            return
+        goal = self.limited(goal, self.limits)
         grip = self.opened if opened else self.closed
         self.step(goal, grip)
         if guarded and self.cmd_step > 0 and self.obs_step < 0.5 * self.cmd_step:
@@ -259,7 +350,8 @@ class CompliantMatingController:
     ) -> MatingTrace:
         """Seat a held peg and report its measured depth before any withdrawal.
 
-        entry_pose is the TCP pose at first contact, including the grasp offset.
+        entry_pose is the TCP pose at first contact. Supply SocketEntryPose
+        for a laterally offset tool. A plain pose assumes a centred tool.
         engagement_offset_m uses the (u, v) basis of insert_axis. max_effort_proxy
         is peak arm effort norm, or joint tracking error norm without effort sensing.
         max_steps includes alignment, recovery, release and withdrawal. A step
@@ -284,7 +376,8 @@ class CompliantMatingController:
             spiral_pitch_m = 0.004  # 2.4 mm between turns
         policy = SpiralSearchPolicy(search_radius_m, spiral_pitch_m)
         compliant = enable_spiral_search and enable_compliance
-        servo = _Servo(hal, self.chain, self.morphology, n, self.max_step_rad, max_steps)
+        transit = entry_pose.transit_step_rad if side and isinstance(entry_pose, SocketEntryPose) else None
+        servo = _Servo(hal, self.chain, self.morphology, n, self.max_step_rad, max_steps, transit)
         p, R = entry_pose.p, entry_pose.R
         touchdown = False
         contact_axial = 0.0
@@ -293,9 +386,19 @@ class CompliantMatingController:
         depth = 0.0
         success = False
         tilt = 0.0
+        timings_ms = {}
 
         def axial() -> float:
             return monitor.axial_progress(servo.pose.p, p, n)
+
+        def capture_depth() -> float:
+            # A direct drop has no spiral point. Measure its actual displacement
+            # from the corrected entry. After a rim search, allow the captured
+            # offset but reject a shaft that wanders away from that point.
+            drift = plane.T @ (servo.pose.p - p) - engagement
+            if round(float(np.linalg.norm(drift)), 6) >= MAX_CAPTURE_DRIFT_M:
+                raise _Stopped("slip_off_rim" if touchdown else "missed_socket")
+            return axial() - contact_axial
 
         def engaged() -> bool:
             # Quantize to micrometres so numerical IK error at an exactly
@@ -323,7 +426,7 @@ class CompliantMatingController:
             backoff = depth - 0.003
             for _ in range(8):
                 servo.move(origin + plane @ offset + backoff * n, relaxed)
-                depth = axial() - contact_axial
+                depth = capture_depth()
                 if depth <= backoff + 0.00004:
                     break
             if depth > backoff + 0.001:
@@ -334,13 +437,22 @@ class CompliantMatingController:
         try:
             # Settle at the standoff before using small tracking errors as contact.
             servo.align(Transform(p - STANDOFF_M * n, R))
+            if side and enable_spiral_search and servo.obs.cameras:
+                t = perf_counter()
+                p = servo.refine_entry(entry_pose)
+                timings_ms["hand_camera"] = 1000 * (perf_counter() - t)
 
             # Measure single-tick tracking in free space. A slow drive needs
             # more commanded travel to produce the same light search probe.
             response = 1.0
-            while axial() < -GUARDED_DISTANCE_M:
-                advance = min(-GUARDED_DISTANCE_M + 0.003, axial() + 0.010)
+            guard = 0.007 if side else GUARDED_DISTANCE_M
+            free_step = 0.020 if side else 0.010
+            while axial() < -guard:
+                advance = min(-guard + (0.001 if side else 0.003), axial() + free_step)
                 servo.move(p + advance * n, R)
+                if servo.cmd_step > 0 and servo.obs_step <= 0.0001:
+                    # Confirm an unexpectedly high surface under the guard.
+                    break
                 if servo.cmd_step > 0.002:
                     response = float(np.clip(servo.obs_step / servo.cmd_step, 0.10, 1.0))
 
@@ -359,11 +471,15 @@ class CompliantMatingController:
                 if stalled and monitor.detect_touchdown(
                     servo.cmd_step, servo.obs_step, float(servo.error @ n), servo.effort
                 ):
-                    touchdown = True
                     contact_axial = axial()
+                    if abs(round(contact_axial, 6)) > MAX_RIM_ERROR_M:
+                        raise _Stopped("missed_socket")
+                    touchdown = True
                     break
-                if axial() >= direct_depth - 0.0001 and engaged():
-                    break
+                if axial() >= direct_depth - 0.0001:
+                    capture_depth()
+                    if engaged():
+                        break
                 if advance == target_depth_m and servo.last_advance <= 0.00001:
                     raise _Stopped("unstable_contact")
 
@@ -372,8 +488,8 @@ class CompliantMatingController:
                     raise _Stopped("blocked_at_entry")
                 contact = p + contact_axial * n
                 preload = min(preload_m, target_depth_m)
-                if servo.jaw_spread() > 0.001:
-                    servo.move(contact - 0.003 * n, R)
+                if not side and servo.jaw_spread() > 0.001:
+                    servo.move(contact - (0.001 if servo.tendon else 0.003) * n, R)
                 # Spend spare ticks on unloaded transfers for a held upright
                 # peg. Keep one light probe per remaining sample and leave
                 # room for seating, unloading, and the optional release.
@@ -389,16 +505,21 @@ class CompliantMatingController:
                     lead = chamfer_tilt_rotation(n, u, tilt) @ R
                     target = contact + du * u + dv * v
                     if searched < lift_ticks:
-                        servo.move(target - 0.001 * n, lead)
-                    # Allow for the actual gap left by the transfer. Aim for
-                    # 0.45 mm of free travel past the face on this tick.
-                    gap = max(0., contact_axial - axial())
-                    probe = min(preload, (0.00045 + (1 - response) * gap) / response)
+                        lift = 0.0006 if servo.tendon else 0.001
+                        servo.move(target - lift * n, lead)
+                    if side:
+                        # One command per side sample must be able to cross
+                        # the engagement threshold on an unobstructed stroke.
+                        probe = min(preload, SEATING_STEP_M / response)
+                    else:
+                        # Allow for the gap after lifting the upright peg.
+                        gap = max(0., contact_axial - axial())
+                        probe = min(preload, (0.00045 + (1 - response) * gap) / response)
                     servo.move(target + probe * n, lead)
                     searched += 1
                     # Load the peg progressively only while it advances. On a
                     # flat face the next lateral sample is due immediately.
-                    for _ in range(4):
+                    for _ in range(0 if side else 4):
                         drop = axial() - contact_axial
                         if (drop <= 0.00035 or servo.obs_step <= 0.00005
                                 or round(drop, 6) >= monitor.drop_threshold_m):
@@ -415,7 +536,13 @@ class CompliantMatingController:
             # Keep the first capture in the trace even while relaxing side load.
             offset = engagement.copy()
             origin = p + contact_axial * n
-            depth = axial() - contact_axial
+            # The first drop after a levered stroke may be the peg slipping
+            # past the rim even if the jaws have already sprung closed again.
+            if (servo.last_flex_tick is not None
+                    and servo.steps - servo.last_flex_tick <= TENDON_GRACE_TICKS):
+                raise _Stopped("slip_off_rim")
+            servo.seating = True
+            depth = capture_depth()
             if shaft_binding(depth):
                 offset, depth = unload_wedge(depth)
             if tilt:
@@ -424,7 +551,7 @@ class CompliantMatingController:
                 for i in reversed(range(unwind)):
                     lead = chamfer_tilt_rotation(n, u, tilt * i / unwind) @ R
                     servo.move(origin + plane @ offset + depth * n, lead)
-                    depth = axial() - contact_axial
+                    depth = capture_depth()
 
             reason = "seated"
             min_depth = (0.875 if compliant or not side else 0.70) * target_depth_m
@@ -434,10 +561,10 @@ class CompliantMatingController:
                     # otherwise integrate into a large sideways command.
                     measured = plane.T @ (servo.pose.p - origin)
                     offset += 0.6 * (measured - offset)
-                step = 0.006 if side and depth >= 0.006 else SEATING_STEP_M
+                step = SIDE_SEATING_STEP_M if side and round(depth, 6) >= 0.005 else SEATING_STEP_M
                 goal = min(target_depth_m, depth + step)
                 servo.move(origin + plane @ offset + goal * n, R, guarded=True)
-                depth = axial() - contact_axial
+                depth = capture_depth()
                 lateral = plane.T @ servo.error
                 if (
                     round(depth, 6) >= min_depth
@@ -455,7 +582,7 @@ class CompliantMatingController:
             # jaws closed. A blocked, elastic wrist can spring back here.
             # Hold this unloaded pose while opening to avoid tipping the peg.
             servo.move(servo.pose.p, servo.pose.R)
-            depth = axial() - contact_axial
+            depth = capture_depth()
             if round(depth, 6) < min_depth or not engaged():
                 raise _Stopped("unstable_contact")
             if release_after:
@@ -469,4 +596,5 @@ class CompliantMatingController:
             touchdown_detected=touchdown, spiral_points_searched=searched,
             engagement_offset_m=engagement, insertion_depth_m=max(0.0, depth),
             max_effort_proxy=servo.max_effort, wedge_recoveries=recoveries,
+            timings_ms=timings_ms,
         )

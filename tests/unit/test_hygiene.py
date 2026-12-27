@@ -53,6 +53,7 @@ OPTIONAL_TOP_PACKAGES = {
     "articulation",
     "mating",
     "nonprehensile",
+    "bimanual",
     "sim",
     "hardware",
 }
@@ -66,6 +67,7 @@ ALLOWED_OPTIONAL_IMPORTS = {
     "articulation": {"scipy"},
     "mating": {"scipy"},
     "nonprehensile": {"scipy"},
+    "bimanual": {"scipy"},
     "primitives": {"scipy"},
     "sim": {"scipy", "mujoco", "mani_skill", "gymnasium", "torch", "cv2"},
     "hardware": {"scipy", "rclpy", "sensor_msgs", "trajectory_msgs", "lerobot", "pyrealsense2"},
@@ -73,6 +75,8 @@ ALLOWED_OPTIONAL_IMPORTS = {
 
 
 def _zone(rel_path: str) -> str:
+    if rel_path == "bimanual/dual_hal.py":
+        return "sim"
     parts = rel_path.split("/")
     if len(parts) >= 2 and parts[0] in OPTIONAL_TOP_PACKAGES:
         return parts[0]
@@ -124,6 +128,7 @@ def violations(source: str, rel_path: str = "core.py"):
                 "articulation",
                 "mating",
                 "nonprehensile",
+                "bimanual",
                 "core",
             ) and root in SIM_MODULES:
                 yield f"simulator privilege import {name} in zone {zone}"
@@ -181,6 +186,11 @@ def test_active_tree():
         ("import mujoco as m", "articulation/screw_id.py"),
         ("import mujoco as m", "mating/controller.py"),
         ("import mujoco as m", "nonprehensile/pushing.py"),
+        ("import mujoco as m", "bimanual/coordinator.py"),
+        ("import mujoco as m", "bimanual/collision.py"),
+        ("import mujoco as m", "bimanual/dual_hal.py"),  # eager top-level sim import forbidden
+        ("import scipy", "agentic.py"),
+        ("import scipy", "studio.py"),
         ("import mujoco as m", "sim/mujoco_hal.py"),  # eager top-level sim import forbidden
         ("from archive.legacy import rua", "core.py"),
         ("x = '/Users/alice/private_data'", "core.py"),

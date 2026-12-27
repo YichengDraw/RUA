@@ -1,8 +1,11 @@
-"""RUA. Drop-in universal single-arm manipulation engine with bounded agent programs."""
+"""RUA. Drop-in universal single- and dual-arm manipulation engine with bounded agent programs."""
 
-__version__ = "0.3.0"
+__version__ = "1.0.0"
 
 __all__ = [
+    "AgenticSession",
+    "BimanualCoordinator",
+    "DualArmCollisionChecker",
     "Session",
     "UniversalGraspPlaceEngine",
     "UniversalManipulationEngine",
@@ -11,6 +14,9 @@ __all__ = [
     "list_hals",
     "make_hal",
     "register_hal",
+    "render_studio_html",
+    "serve_studio",
+    "summarize_scene",
 ]
 
 
@@ -19,6 +25,18 @@ def __getattr__(name: str):
         from .sdk import Session
 
         return Session
+    if name in {"AgenticSession", "summarize_scene"}:
+        from . import agentic
+
+        return getattr(agentic, name)
+    if name in {"BimanualCoordinator", "DualArmCollisionChecker"}:
+        from . import bimanual
+
+        return getattr(bimanual, name)
+    if name in {"render_studio_html", "serve_studio"}:
+        from . import studio
+
+        return getattr(studio, name)
     if name in {"UniversalGraspPlaceEngine", "UniversalManipulationEngine"}:
         from . import engine
 

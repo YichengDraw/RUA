@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Iterator
-from itertools import chain
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -77,38 +76,64 @@ def _footprint(
     angles = yaw + np.linspace(-math.pi / 4, math.pi / 4, 61)
     axes = np.stack((np.cos(angles), np.sin(angles)), axis=1)
     bases = np.stack((axes, np.column_stack((-axes[:, 1], axes[:, 0]))), axis=2)
-    lo, hi = np.percentile(points @ bases, [1, 99], axis=1)
-    i = int(np.argmin(np.prod(hi - lo, axis=1)))
+    projected = points @ bases
+    lo, hi = np.percentile(projected, [1, 99], axis=1)
+    if directed:
+        # A diagonal box can be smaller when a few corners are missing.
+        # Fit the union of a bar and a stem of equal thickness instead.
+        # Each point needs either a bar extending to its distance from the
+        # edge, or a stem twice its distance from the centre line.
+        middle = (lo + hi) / 2
+        widths = []
+        for j in (0, 1):
+            stem = 2 * np.abs(projected[:, :, 1 - j] - middle[:, None, 1 - j])
+            for bar in (projected[:, :, j] - lo[:, None, j],
+                        hi[:, None, j] - projected[:, :, j]):
+                widths.append(np.percentile(np.minimum(bar, stem), 98, axis=1))
+        thickness = np.min(widths, axis=0)
+        i = int(np.argmin(thickness * ((hi - lo).sum(axis=1) - thickness)))
+    else:
+        i = int(np.argmin(np.prod(hi - lo, axis=1)))
     basis = bases[i]
     center = basis @ ((hi[i] + lo[i]) / 2)
     half = (hi[i] - lo[i]) / 2
     if directed:
-        # A tee is not invariant under a half turn. Find the axis running
-        # from the broad crossbar to the narrow stem, even for a square AABB.
+        # Either box axis can be the stem. Compare the two halves, then
+        # require the wide end to extend past BOTH sides of the narrow one.
+        # A single visible wing or a dense side wall is an ambiguous view.
         local = (points - center) @ basis
+        candidates = []
         for j in (0, 1):
-            ends = [local[s * local[:, j] > 0.6 * half[j], 1 - j] for s in (-1, 1)]
-            if min(map(len, ends)) < 3:
+            ends = [local[s * local[:, j] > 0, 1 - j] for s in (-1, 1)]
+            if min(map(len, ends)) < 3 or half[1 - j] <= 0:
                 continue
-            widths = [np.ptp(np.percentile(p, [5, 95])) for p in ends]
-            if min(widths) < 0.55 * max(widths) and max(widths) > 1.3 * half[1 - j]:
-                axis = basis[:, j] * (1 if widths[0] > widths[1] else -1)
-                # Use area, not pixel density, to compensate for the offset
-                # between the bounding-box centre and the centroid of a tee.
-                length = 2 * half[j]
-                span = 2 * half[1 - j]
-                thickness = min(widths)
-                offset = (
-                    (span - thickness)
-                    * (length - thickness)
-                    / (2 * (span + length - thickness))
-                )
-                return (
-                    center - offset * axis,
-                    math.atan2(axis[1], axis[0]),
-                    half[[j, 1 - j]],
-                    True,
-                )
+            bounds = np.array([np.percentile(p, [5, 95]) for p in ends])
+            widths = np.ptp(bounds, axis=1)
+            narrow = int(np.argmin(widths))
+            wide = 1 - narrow
+            wings = (bounds[narrow] - bounds[wide]) * [1, -1]
+            if (widths[narrow] < 0.6 * widths[wide]
+                    and widths[wide] > 1.2 * half[1 - j]
+                    and min(wings) > 0.08 * widths[wide]):
+                contrast = (widths[wide] - widths[narrow]) / (2 * half[1 - j])
+                thickness = np.ptp(np.percentile(ends[narrow], [1, 99]))
+                candidates.append((contrast, j, 2 * narrow - 1, thickness))
+        if candidates:
+            # Compare both axes before choosing the crossbar. The two wings
+            # can be sampled unequally, especially by an oblique camera.
+            _, j, sign, thickness = max(candidates)
+            axis = sign * basis[:, j]
+            length, span = 2 * half[[j, 1 - j]]
+            # Area centroid of the crossbar and stem, independent of pixel density.
+            offset = (span - thickness) * (length - thickness) / (
+                2 * (span + length - thickness)
+            )
+            return (
+                center - offset * axis,
+                math.atan2(axis[1], axis[0]),
+                half[[j, 1 - j]],
+                True,
+            )
     j = int(np.argmax(half))
     return center, math.atan2(basis[1, j], basis[0, j]), half[[j, 1 - j]], False
 
@@ -124,18 +149,19 @@ def compute_push_contact_pose(
     pusher_radius_m: float = 0.02,
     table_z_m: float = 0.0,
     obj_height_m: float = 0.05,
+    follow_through_m: float = 0.020,
 ) -> tuple[Transform, Transform, float]:
     """Plan a tip sweep, including the free approach to the trailing object face.
 
     Extents are half lengths. Both push and pull apply force toward the goal.
     For a pull, the hook descends *past* the object and the shaft points away
     from the goal. A poke starts 10 mm behind contact and follows through
-    by 20 mm. Other strokes include 15 mm of approach clearance.
+    by 20 mm by default. Other strokes include 15 mm of approach clearance.
     """
     if mode not in _MODES:
         raise ValueError(f"unsupported transport mode {mode!r}")
     center, half = _xy(obj_xy), _xy(obj_extents_xy)
-    if np.any(half <= 0) or pusher_radius_m < 0 or obj_height_m <= 0:
+    if np.any(half <= 0) or pusher_radius_m < 0 or obj_height_m <= 0 or follow_through_m < 0:
         raise ValueError("invalid contact geometry")
     u = np.array([math.cos(obj_yaw), math.sin(obj_yaw)])
     basis = np.column_stack((u, [-u[1], u[0]]))
@@ -155,7 +181,7 @@ def compute_push_contact_pose(
     contact = min(radius, float(np.min(bounds[active] / np.abs(projected[active]))))
     if mode == "poke":
         approach = contact + 0.010
-        distance += 0.020
+        distance += follow_through_m
     else:
         approach = radius + 0.015
     start = center + lateral - approach * d
@@ -189,6 +215,12 @@ def _line(a: Transform, b: Transform, spacing: float = 0.015) -> Iterator[Transf
         yield Transform(a.p + f * (b.p - a.p), R)
 
 
+def _sample_path(path: tuple[Transform, ...], spacing: float) -> Iterator[Transform]:
+    yield path[0]
+    for a, b in zip(path, path[1:]):
+        yield from _line(a, b, spacing)
+
+
 def _approach(
     current: Transform, start: Transform, hover: float, spacing: float = 0.025
 ) -> Iterator[Transform]:
@@ -198,6 +230,31 @@ def _approach(
     above = _at_z(start, hover)
     yield above
     yield from _line(above, start, spacing)
+
+
+def _nearest_compact_object(
+    scene: SceneSnapshot, previous: PerceivedObject, travel_m: float
+) -> PerceivedObject | None:
+    """Reacquire a shaded tabletop block within one stroke of its last sighting."""
+    size = max(previous.footprint_xy)
+    if not 0.012 <= size <= 0.085:
+        return None
+    nearest = None
+    best = travel_m + 0.5 * size
+    for candidate in scene.objects:
+        height = candidate.bbox_max[2] - scene.table_z_m
+        short, long = sorted(candidate.footprint_xy)
+        if (
+            len(candidate.points) < 3
+            or not 0.012 <= height <= 0.085
+            or not 0.45 * size <= long <= 1.6 * size
+            or short < 0.35 * long
+        ):
+            continue
+        distance = float(np.linalg.norm(candidate.centroid[:2] - previous.centroid[:2]))
+        if distance <= best:
+            nearest, best = candidate, distance
+    return nearest
 
 
 class _Controller:
@@ -313,19 +370,19 @@ class _Motion:
         return tcp if self.tool is None else ToolFrameAdapter.tcp_to_tip(tcp, self.tool)
 
     def locate(
-        self, perceiver: ScenePerceiver, selector: ObjectSelector
+        self,
+        perceiver: ScenePerceiver,
+        selector: ObjectSelector,
+        *,
+        previous: PerceivedObject | None = None,
+        travel_m: float = 0.0,
     ) -> tuple[SceneSnapshot, PerceivedObject]:
         if self.steps and not self.obs.cameras:
             self.obs = self.hal.observe()
         tcp = self.tcp
         capsules = self.chain.link_capsules_world(self.q)
         if self.tool is not None:
-            tip = ToolFrameAdapter.tcp_to_tip(tcp, self.tool)
-            elbow = tip.p - tcp.R @ self.tool.hook_offset_tcp
-            if np.linalg.norm(elbow - tcp.p) > 1e-6:
-                capsules.append((tcp.p, elbow, self.tool.tip_radius_m))
-            if np.linalg.norm(tip.p - elbow) > 1e-6:
-                capsules.append((elbow, tip.p, self.tool.tip_radius_m))
+            capsules.extend(ToolFrameAdapter.capsules_world(tcp, self.tool))
         scene = perceiver.perceive(self.obs, capsules_world=capsules, wrist_pose=tcp)
         try:
             if callable(selector):
@@ -336,6 +393,8 @@ class _Motion:
                     obj = perceiver.resolve_query(scene, selector)
         except LookupError:
             obj = None
+        if previous is not None and (obj is None or len(obj.points) < 3):
+            obj = _nearest_compact_object(scene, previous, travel_m)
         if obj is None or len(obj.points) < 3:
             raise _Blocked("object_not_found")
         return scene, obj
@@ -346,10 +405,13 @@ class _Motion:
         target = (
             tip if self.tool is None else ToolFrameAdapter.tip_to_tcp(tip, self.tool)
         )
+        # A loaded tool was calibrated at the measured gap. Its squeeze
+        # setpoint can be much smaller, especially on a compliant linkage.
+        gap = None if self.tool is not None and not self.free_yaw else width
         q, _, _, ok = self.chain.inverse_kinematics(
             target,
             seed,
-            tcp_local=self._tcp_local(width),
+            tcp_local=self._tcp_local(gap),
             free_yaw=self.free_yaw,
             pos_tol=0.0001,
             rot_tol=0.001,
@@ -442,6 +504,15 @@ def _contact_rotation(motion: _Motion, heading: np.ndarray, mode: str) -> np.nda
         shaft = tool.shaft_axis_tcp
         axis = tcp_R @ shaft
         bend = tool.hook_offset_tcp
+        if _flat_hook(tool):
+            # Map the measured shaft and blade together. Their handedness
+            # chooses which side of the cube the handle must pass along.
+            blade = normalize(bend - shaft * (bend @ shaft))
+            normal = np.cross(shaft, blade)
+            lateral = np.copysign(1.0, normal[2]) * np.cross(-_UP, heading)
+            local = np.column_stack((shaft, blade, normal))
+            world = np.column_stack((heading, lateral, np.cross(heading, lateral)))
+            return world @ local.T @ tool.T_tcp_to_tip.R
         if abs(shaft[2]) < 0.5 and abs(bend[2]) <= 0.5 * np.linalg.norm(bend):
             # A rod pinched across its shaft extends out of the side of the
             # hand. Keep the fingers pointing down and the working end ahead.
@@ -473,12 +544,31 @@ def _contact_rotations(
         yield rodrigues(np.cross(heading, _UP), math.radians(15)) @ nominal
     if motion.tool is None or motion.free_yaw:
         return
-    for tilt in (0.0, math.radians(12)):
-        pitched = rodrigues(np.cross(heading, -_UP), tilt) @ nominal
-        for yaw in (0.0, math.radians(20), -math.radians(20)):
-            for flip in (0.0, math.pi):
+    tool = motion.tool
+    if mode == "tool_pull" and _flat_hook(tool):
+        # Pitch about the blade, never turn the handle through the cube.
+        # The blade remains horizontal and normal to the pull direction.
+        for degrees in (6, 12):
+            yield rodrigues(np.cross(heading, -_UP), math.radians(degrees)) @ nominal
+        return
+    # Keep the striking end of a poke ahead of the fingers on all retries.
+    tilts = (0, 6, 12) if mode == "poke" else (0, 12)
+    flips = (0,) if mode in ("poke", "tool_pull") else (0, 180)
+    for tilt in tilts:
+        pitched = rodrigues(np.cross(heading, -_UP), math.radians(tilt)) @ nominal
+        for yaw in (0, 20, -20):
+            for flip in flips:
                 if tilt or yaw or flip:
-                    yield rodrigues(_UP, yaw + flip) @ pitched
+                    yield rodrigues(_UP, math.radians(yaw + flip)) @ pitched
+
+
+def _flat_hook(tool: ToolFrameSpec | None) -> bool:
+    if tool is None:
+        return False
+    bend = tool.hook_offset_tcp
+    return (np.linalg.norm(bend[:2]) >= 0.015
+            and abs(bend[2]) < 0.5 * np.linalg.norm(bend)
+            and abs(tool.shaft_axis_tcp[2]) < 0.5)
 
 
 def _align(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -507,45 +597,59 @@ def _stroke_obstacles(
     tool: ToolFrameSpec | None,
     radius: float,
     mode: str,
+    goal_xy: np.ndarray | None = None,
 ) -> np.ndarray:
     """Remove returns from the held tool at its measured pose, before transfer."""
-    others = [o for o in scene.objects if o.object_id != obj.object_id]
+    others = [o.points for o in scene.objects if o.object_id != obj.object_id]
     points = scene.obstacle_points
-    if tool is None or np.linalg.norm(tool.T_tcp_to_tip.p) == 0:
-        return np.vstack([points, *(o.points for o in others)]) if others else points
+    if others:
+        points = np.vstack([points, *others])
+    if mode in ("poke", "tool_pull") and len(points):
+        # A colour boundary can split the target across several clusters.
+        margin = 0.006
+        target = (
+            np.all(points[:, :2] >= obj.bbox_min[:2] - margin, axis=1)
+            & np.all(points[:, :2] <= obj.bbox_max[:2] + margin, axis=1)
+            & (points[:, 2] <= obj.bbox_max[2] + margin)
+        )
+        points = points[~target]
+    pulling = mode == "tool_pull"
+    if tool is None or not len(points) or (
+        not pulling and np.linalg.norm(tool.T_tcp_to_tip.p) == 0
+    ):
+        return points
 
     tcp = ToolFrameAdapter.tip_to_tcp(current, tool)
     elbow = current.p - tcp.R @ tool.hook_offset_tcp
-    pulling = mode == "tool_pull"
-    grounded = []
-    clouds = [points]
-    for other in others:
-        if pulling:
-            # Keep whole table-supported clusters, including tall obstacles
-            # whose tops fall inside the enlarged hand mask.
-            if other.bbox_min[2] <= scene.table_z_m + 0.012:
-                grounded.append(other.points)
-                continue
-            if (
-                other.centroid[2] > scene.table_z_m + 0.060
-                and np.linalg.norm(other.centroid - tcp.p) <= 0.25
-            ):
-                continue
-        clouds.append(other.points)
-    if len(clouds) > 1:
-        points = np.vstack(clouds)
-    if len(points):
-        mask_radius = radius + (0.055 if pulling else 0.032)
-        # Clamping to the segment endpoints includes the ball around the TCP.
-        held = (_segment_distances(points, tcp.p, elbow) < mask_radius) | (
-            _segment_distances(points, elbow, current.p) < mask_radius
+    tail = ToolFrameAdapter.shaft_start(tcp, tool)
+    if pulling:
+        # Apply the same point mask to split clusters and unlabelled returns.
+        height = points[:, 2] - scene.table_z_m
+        keep = (height > 0.008) & (height < 0.120)
+        if goal_xy is not None:
+            # A thin goal marking can survive the support-plane fit.
+            on_pad = np.linalg.norm(points[:, :2] - goal_xy, axis=1) < 0.065
+            keep &= ~((height < 0.016) & on_pad)
+        points = points[keep]
+    distance = np.minimum(
+        _segment_distances(points, tail, elbow),
+        _segment_distances(points, elbow, current.p),
+    )
+    if pulling:
+        held = (distance <= radius + 0.075) | (
+            (points[:, 2] > scene.table_z_m + 0.055) & (distance <= 0.35)
         )
-        if pulling:
-            # Unclustered low returns have no other evidence of table support.
-            raw = scene.obstacle_points
-            held[: len(raw)] &= raw[:, 2] > scene.table_z_m + 0.060
-        points = points[~held]
-    return np.vstack([points, *grounded]) if grounded else points
+    elif mode == "poke":
+        # Solid square pegs have corners outside a circular shaft capsule.
+        # Account for those corners and the pads at the *current* grasp.
+        held = distance <= math.sqrt(2) * radius + 0.006
+        jaw = tcp.inv().apply(points)
+        held |= ((np.abs(jaw[:, 0]) <= radius + 0.012)
+                 & (np.abs(jaw[:, 1]) <= radius + 0.025)
+                 & (jaw[:, 2] >= -0.055) & (jaw[:, 2] <= radius))
+    else:
+        held = distance < radius + 0.032
+    return points[~held]
 
 
 def _stroke(
@@ -559,45 +663,67 @@ def _stroke(
     spacing: float = 0.007,
     mode: str = "push",
     compact: bool = False,
+    goal_xy: np.ndarray | None = None,
+    hook_gap_m: float = 0.025,
 ) -> Iterator[Transform]:
     top = float(obj.bbox_max[2])
     tool = motion.tool
     hook_pull = (
         mode == "tool_pull"
         and tool is not None
-        and np.linalg.norm(tool.hook_offset_tcp) > 0.02
+        and np.linalg.norm(tool.hook_offset_tcp) >= 0.015
     )
-    clearance = max(0.015, radius + 0.003) if compact else 0.05
+    clearance = max(0.030, radius + 0.003) if compact else 0.05
     hover = top + clearance
     if tool is not None and np.linalg.norm(tool.hook_offset_tcp) > 1e-6:
         # A short hook may need to contact above mid-height to clear the
         # observed top face with both the shaft and the bend.
         tcp = ToolFrameAdapter.tip_to_tcp(start, tool)
         bend = tcp.R @ tool.hook_offset_tcp
+        if hook_pull:
+            back = normalize(start.p[:2] - end.p[:2])
+            far = np.max((obj.points[:, :2] - start.p[:2]) @ back)
+            # The entire inside face of the blade clears the far side on
+            # descent. Reach retries shorten only the free gap, not the pull.
+            start = Transform(start.p + np.r_[(far + radius + hook_gap_m) * back, 0.0], start.R)
         if abs(bend[2]) < 0.5 * np.linalg.norm(bend):
-            # A flat hook catches the target on its inside edge, leaving
-            # the long shaft beside the object. Limit the overhang by the
-            # actual gap between the shaft and the visible near face.
             lateral = normalize(bend[:2])
+            if hook_pull:
+                # Keep the shaft beside the target for the entire sweep.
+                lateral = np.array([-back[1], back[0]])
+                if lateral @ bend[:2] < 0:
+                    lateral = -lateral
+                if _flat_hook(tool) and (abs(back @ bend[:2]) > 0.001
+                                         or (tcp.R @ tool.shaft_axis_tcp)[:2] @ back < 0.9):
+                    raise _Blocked("hook_misaligned")
             span = float(bend[:2] @ lateral)
             near = float(np.min((obj.points[:, :2] - start.p[:2]) @ lateral))
-            overhang = np.clip(span + near - radius - 0.005, 0.0, 0.30 * span)
+            if hook_pull:
+                # A short prong catches the nearer edge instead of straddling
+                # the centre. Account for the whole shaft on angled approaches.
+                shaft = min(span, (start.p[:2] - tcp.p[:2]) @ lateral)
+                limit = shaft + near - radius - 0.005
+                overhang = min(limit, 0.30 * span)
+                if hook_gap_m < 0.010 and limit > 0:
+                    # Slide the grasp towards the base along the blade, keeping
+                    # its tip across the centre and the shaft clear of the cube.
+                    base = motion.chain.morphology.base_pose.p[:2]
+                    overhang = np.clip((base - tcp.p[:2]) @ lateral, min(0.005, limit), limit)
+                if overhang + radius <= near:
+                    raise _Blocked("hook_too_shallow")
+            else:
+                overhang = np.clip(span + near - radius - 0.005, 0.0, 0.30 * span)
             shift = np.r_[overhang * lateral, 0.0]
             start, end = (
                 Transform(start.p + shift, start.R),
                 Transform(end.p + shift, end.R),
             )
-        if hook_pull:
-            # Leave the loaded endpoint fixed. The prong needs extra room
-            # behind the object only while descending through its height.
-            back = normalize(start.p[:2] - end.p[:2])
-            start = Transform(start.p + np.r_[0.022 * back, 0.0], start.R)
         tcp = ToolFrameAdapter.tip_to_tcp(start, tool)
         elbow = start.p - bend
         under_shaft = _segment_distances(obj.points[:, :2], tcp.p[:2], elbow[:2])
         if np.any(under_shaft < radius + 0.003):
             rise = max(0.0, top + radius + 0.003 - min(tcp.p[2], elbow[2]))
-            if start.p[2] + rise >= top:
+            if start.p[2] + rise - (radius if hook_pull else 0.0) >= top:
                 raise _Blocked("hook_too_shallow")
             start, end = _at_z(start, start.p[2] + rise), _at_z(end, end.p[2] + rise)
 
@@ -607,22 +733,12 @@ def _stroke(
         # Keep the underside of a thick horizontal shaft off the table.
         rise = max(0.0, scene.table_z_m + radius + 0.002 - min(tcp.p[2], elbow[2]))
         if start.p[2] + rise - radius >= top:
-            raise _Blocked("shaft_path_obstructed")
+            raise _Blocked("insufficient_vertical_overlap")
         start, end = _at_z(start, start.p[2] + rise), _at_z(end, end.p[2] + rise)
 
     tool_contact = mode in ("poke", "tool_pull")
     current = motion.tip
-    points = _stroke_obstacles(scene, obj, current, tool, radius, mode)
-    if tool_contact and len(points):
-        # A colour boundary can split target returns into nearby clusters.
-        # Only exclude the measured footprint plus the depth noise margin.
-        margin = 0.006
-        target = (
-            np.all(points[:, :2] >= obj.bbox_min[:2] - margin, axis=1)
-            & np.all(points[:, :2] <= obj.bbox_max[:2] + margin, axis=1)
-            & (points[:, 2] <= top + margin)
-        )
-        points = points[~target]
+    points = _stroke_obstacles(scene, obj, current, tool, radius, mode, goal_xy)
     if len(points):
         # Determine the transfer height before checking the vertical moves.
         nearby = (
@@ -650,24 +766,61 @@ def _stroke(
                 raise _Blocked("contact_path_obstructed")
         if tool is not None and np.linalg.norm(tool.T_tcp_to_tip.p) > 0:
             tcp = ToolFrameAdapter.tip_to_tcp(start, tool)
+            tail = ToolFrameAdapter.shaft_start(tcp, tool)
             elbow = start.p - tcp.R @ tool.hook_offset_tcp
-            low = min(tcp.p[2], elbow[2], start.p[2]) - radius - 0.003
+            low = min(tail[2], elbow[2], start.p[2]) - radius - 0.003
             high = points[points[:, 2] > low]
             if len(high):
-                for pose in (start, *_line(start, end, 0.005)):
+                # A post can be above the loaded sweep but intersect the
+                # shaft as it descends or withdraws.
+                path = (_at_z(start, hover), start, end, _at_z(end, hover))
+                for pose in _sample_path(path, 0.005):
                     shift = pose.p - start.p
                     if np.any(
-                        _segment_distances(high, tcp.p + shift, elbow + shift)
+                        _segment_distances(high, tail + shift, elbow + shift)
                         < radius + 0.003
                     ) or np.any(
                         _segment_distances(high, elbow + shift, pose.p) < radius + 0.003
                     ):
                         raise _Blocked("shaft_path_obstructed")
-    yield from _approach(current, start, hover, 0.04 if compact else 0.025)
+    flat_pull = hook_pull and _flat_hook(tool)
+    if flat_pull:
+        # Carry the blade well above the block throughout the outward transfer
+        # (clearing any gravity sag on a tendon-held hook) before descending.
+        out_hover = hover + (0.075 if not motion.fast else 0.0)
+        high = _at_z(current, max(out_hover, current.p[2]))
+        above = _at_z(start, high.p[2])
+        yield from _line(current, high, 0.028)
+        yield from _line(high, above, 0.060)
+        yield above
+        yield from _line(above, start, 0.025)
+    elif compact:
+        # One drop and one lift setpoint. The joint planner still splits
+        # either move if it would exceed the configured increment.
+        if current.p[2] <= top:
+            yield _at_z(current, hover)
+        yield _at_z(start, hover)
+        yield start
+    else:
+        yield from _approach(current, start, hover)
+    if hook_pull and motion.fast:
+        # Let the blade seat behind the far face before accelerating inwards.
+        yield start
     yield from _line(start, end, spacing)
-    if spacing > 0.02:
+    if compact or spacing > 0.02:
         yield end
-    yield from _line(end, _at_z(end, hover), 0.04 if compact else 0.028)
+    if compact and motion.free_yaw:
+        yield Transform(end.p + 0.045 * _UP, end.R)
+    elif compact:
+        yield _at_z(end, hover)
+    elif flat_pull and not motion.fast:
+        # Clear the puck vertically before moving the hand out of view.
+        lifted = _at_z(end, max(hover, end.p[2] + 0.10))
+        back = motion.chain.morphology.base_pose.R[:, 0]
+        yield from _line(end, lifted, 0.020)
+        yield from _line(lifted, Transform(lifted.p - 0.08 * back, end.R), 0.020)
+    else:
+        yield from _line(end, _at_z(end, hover), 0.028)
 
 
 def _plan_stroke(
@@ -680,29 +833,85 @@ def _plan_stroke(
     width: float | None,
     *,
     compact: bool = False,
+    goal_xy: np.ndarray | None = None,
+    max_hook_gap_m: float = 0.025,
+    brisk: bool = False,
 ) -> list[tuple[np.ndarray, float | None]]:
     reason = "contact_not_observed"
+    spacing = 0.027 if motion.fast else 0.007
+    if compact:
+        spacing = 0.022 if brisk else 0.017
+    elif mode == "poke" and motion.fast:
+        # Keep individual loaded increments below a small block's half-width.
+        spacing = 0.019
+    elif mode == "tool_pull":
+        spacing = 0.020 if motion.fast else 0.014
+    flat_pull = mode == "tool_pull" and _flat_hook(motion.tool)
+    gaps = [max_hook_gap_m]
+    if flat_pull:
+        gaps.extend(gap for gap in (0.012, 0.004) if gap < max_hook_gap_m)
     for start, end in contacts:
         for rotation in _contact_rotations(motion, start.R[:, 0], mode):
-            path = _stroke(
-                motion,
-                scene,
-                obj,
-                Transform(start.p, rotation),
-                Transform(end.p, rotation),
-                radius,
-                spacing=0.035 if compact else (0.027 if motion.fast else 0.007),
-                mode=mode,
-                compact=compact,
-            )
-            try:
-                return motion.plan((pose, width) for pose in path)
-            except _Blocked as exc:
-                if str(exc) == "step_budget" or reason in (
-                    "contact_not_observed", "unreachable_waypoint"
-                ):
-                    reason = str(exc)
+            # Check the composed TCP against actual joint limits. Only trim
+            # the approach if the full-clearance path cannot be executed.
+            for gap in gaps:
+                path = _stroke(
+                    motion,
+                    scene,
+                    obj,
+                    Transform(start.p, rotation),
+                    Transform(end.p, rotation),
+                    radius,
+                    spacing=spacing,
+                    mode=mode,
+                    compact=compact,
+                    goal_xy=goal_xy,
+                    hook_gap_m=gap,
+                )
+                try:
+                    return motion.plan((pose, width) for pose in path)
+                except _Blocked as exc:
+                    if str(exc) == "step_budget" or reason in (
+                        "contact_not_observed", "unreachable_waypoint"
+                    ):
+                        reason = str(exc)
     raise _Blocked(reason)
+
+
+def _execute_hook_pull(
+    motion: _Motion,
+    plan: list[tuple[np.ndarray, float | None]],
+    obj: PerceivedObject,
+    pull: np.ndarray,
+) -> None:
+    """Wait for the measured blade to clear the far face before lowering it."""
+    tool = motion.tool
+    radius = tool.tip_radius_m
+    far = float(np.min(obj.points[:, :2] @ pull)) - radius
+    extra_holds = min(3, motion.limit - motion.steps - len(plan))
+    for i, (q, width) in enumerate(plan):
+        tcp = motion.chain.forward_kinematics(q, tcp_local=motion._tcp_local())[0]
+        tip = ToolFrameAdapter.tcp_to_tip(tcp, tool)
+        if tip.p[2] > obj.bbox_max[2] + radius + 0.005:
+            motion.step(q, width)
+            continue
+        # Hold the last high setpoint if the wrist lags the transfer. Reserve
+        # every tick already committed to the pull and withdrawal.
+        for retry in range(1 + extra_holds):
+            tcp = motion.tcp
+            tip = ToolFrameAdapter.tcp_to_tip(tcp, tool)
+            elbow = tip.p - tcp.R @ tool.hook_offset_tcp
+            if max(tip.p[:2] @ pull, elbow[:2] @ pull) <= far:
+                motion.execute_plan(plan[i:])
+                return
+            if not i or retry == extra_holds:
+                raise _Blocked("hook_not_past_object")
+            motion.step(*plan[i - 1])
+    raise _Blocked("insufficient_vertical_overlap")
+
+
+def _centred_sweep(turn: float, distance: float) -> bool:
+    return abs(turn) <= 0.18 and distance > 0.035
 
 
 def _stick_contacts(
@@ -715,41 +924,47 @@ def _stick_contacts(
     stroke: float,
     radius: float,
     z: float,
-    *,
-    corrective: bool = False,
 ) -> Iterator[tuple[Transform, Transform]]:
-    """Try the desired moment arm first, then nearby points on the tee."""
+    """Push through a signed moment arm, recomputed from each observed tee."""
     points = obj.points[:, :2] - center
     distance = float(np.linalg.norm(delta))
     stem = np.array([math.cos(yaw), math.sin(yaw)])
-    if corrective and distance > 1e-6:
-        # First try a direct push through the centre, without a yaw bias.
-        turn = 0.0
-    # Near the goal apply opposing, off-centre strokes along the stem.
-    # The two sides of the crossbar provide torque of either sign.
-    if distance < 0.04 * abs(turn) or distance < 1e-6:
-        d = stem if delta @ stem >= 0 else -stem
+    side = np.array([-stem[1], stem[0]])
+    rotating = abs(turn) > 0.35
+    finishing = distance <= 0.04 and not rotating
+    if rotating or (finishing and turn and distance < 0.060 * abs(turn)):
+        # Push an outer crossbar wing along the stem, or the stem sideways.
+        # Both produce the requested torque. Prefer the least translation
+        # away from the target, so successive corrections can oppose drift.
+        tangents = (stem, -stem, math.copysign(1.0, turn) * side)
+        travel = min(stroke, np.clip(0.080 * abs(turn), 0.010, 0.080 if rotating else 0.025))
+        lever = math.copysign(0.070, turn)
+        for d in sorted(tangents, key=lambda v: -(v @ delta)):
+            yield from _stick_lines(points, center, d, travel, lever, radius, z)
+        return
+    d = delta / distance if distance > 1e-6 else stem
+    if _centred_sweep(turn, distance):
+        # A centred sweep preserves alignment. Allow for slip under load.
+        travel = min(stroke, distance + 0.015, 0.11)
+        lever = 0.0
     else:
-        d = delta / distance
-    travel = min(stroke, max(distance, 0.06 * abs(turn)))
-    # For a planar pressure distribution, turn per metre scales as the
-    # moment arm divided by the squared radius of gyration.
-    lever = turn * (half @ half) / (3 * max(travel, 0.01))
+        travel = min(stroke, distance, 0.035 if finishing else math.inf)
+        # Approximate the squared radius of gyration from the observed footprint.
+        lever = np.clip(turn * (half @ half) / (3 * max(travel, 0.01)), -0.055, 0.055)
     yield from _stick_lines(points, center, d, travel, lever, radius, z)
-    if corrective:
-        # Try the tee's two face normals in order of progress toward the goal.
-        # For an axis-aligned goal, approach from either side at 45 degrees.
-        faces = np.array([stem, [-stem[1], stem[0]]])
-        projections = faces @ d
-        if np.min(np.abs(projections)) < 0.2:
-            side = np.array([-d[1], d[0]])
-            headings = ((d + side) / math.sqrt(2), (d - side) / math.sqrt(2))
-        else:
-            order = np.argsort(-np.abs(projections))
-            headings = faces[order] * np.sign(projections[order, None])
-        for heading in headings:
-            length = min(stroke, float(delta @ heading)) if distance > 1e-6 else travel
-            yield from _stick_lines(points, center, heading, length, lever, radius, z)
+    # If the preferred approach is unreachable, preserve the moment arm
+    # on the two face normals, or at ±45° for an axis-aligned target.
+    faces = np.array([stem, side])
+    projections = faces @ d
+    if np.min(np.abs(projections)) < 0.2:
+        side = np.array([-d[1], d[0]])
+        headings = ((d + side) / math.sqrt(2), (d - side) / math.sqrt(2))
+    else:
+        order = np.argsort(-np.abs(projections))
+        headings = faces[order] * np.sign(projections[order, None])
+    for heading in headings:
+        length = min(stroke, float(delta @ heading)) if distance > 1e-6 else travel
+        yield from _stick_lines(points, center, heading, length, lever, radius, z)
 
 
 def _stick_lines(
@@ -761,15 +976,23 @@ def _stick_lines(
     radius: float,
     z: float,
 ) -> Iterator[tuple[Transform, Transform]]:
+    # n x d = +1. Moving along the contact line leaves the signed moment
+    # unchanged, including the free approach and shortened fallback strokes.
     normal = np.array([d[1], -d[0]])
     across, along = points @ normal, points @ d
     lo, hi = np.percentile(across, [1, 99])
-    lever = float(np.clip(lever, 0.72 * lo, 0.72 * hi))
+    if lever:
+        available = hi if lever > 0 else -lo
+        if available <= 0:
+            return
+        lever = math.copysign(min(abs(lever), 0.8 * available), lever)
     x = np.r_[d, 0.0]
     rotation = np.column_stack((x, np.cross(-_UP, x), -_UP))
-    nudge = min(0.012, 0.15 * (hi - lo))
+    nudge = min(0.010 if abs(lever) >= 0.060 else 0.012, 0.15 * (hi - lo))
     lines = []
     for offset in (lever, lever - nudge, lever + nudge):
+        if abs(offset) > 0.080 + 1e-9 or (lever and offset * lever <= 0):
+            continue
         # Recompute first contact for each line. The stem and crossbar can
         # have very different depths even on adjacent lines.
         lateral = np.abs(across - offset)
@@ -791,6 +1014,75 @@ def _stick_lines(
             yield start, Transform(np.r_[contact + length * d, z], rotation)
 
 
+def _pick_up_hook(
+    motion: _Motion,
+    perceiver: ScenePerceiver,
+    selector: ObjectSelector,
+    pad_to_tcp: Transform,
+) -> float:
+    """Pinch a flat handle at the pad midpoint, then lift with the same squeeze."""
+    scene, obj = motion.locate(perceiver, selector)
+    hook = ToolFrameAdapter.fit_tabletop(obj.points, scene.table_z_m)
+    if hook is None or np.linalg.norm(hook.blade) < 0.015:
+        raise _Blocked("hook_not_observed")
+    hand = motion.hand
+    width = 2 * hook.radius
+    if not motion.fingers or not hand.min_aperture_m < width < hand.max_aperture_m - 0.003:
+        raise _Blocked("aperture_mismatch")
+    coupled = motion.chain.morphology.metadata.get("tendon_driven", False)
+    opened = min(hand.max_aperture_m, width + 0.024)
+    closed = hand.min_aperture_m if coupled else max(hand.min_aperture_m, width - 0.018)
+    # Keep enough shaft beyond the grip to reach a distant block. A compliant
+    # pinch moves closer to the bend to reduce the load on the narrow pads.
+    shaft = hook.elbow - hook.tail
+    center = hook.tail + (0.35 if coupled else 0.25) * shaft
+    current = motion.tcp
+    axis = normalize(shaft)
+    if axis @ current.R[:, 0] < 0:
+        axis = -axis
+    for x in (axis, -axis):
+        pad = Transform(center, np.column_stack((x, np.cross(-_UP, x), -_UP)))
+        grasp = pad @ pad_to_tcp
+        hover = grasp.p[2] + 0.090
+        approach = _approach(current, grasp, hover, 0.035 if motion.fast else 0.012)
+        try:
+            plan = motion.plan((pose, opened) for pose in approach)
+            break
+        except _Blocked as exc:
+            reason = str(exc)
+    else:
+        raise _Blocked(reason)
+    # Reserve the closing ramp, loaded lift and final hold before descent.
+    ramp = (0.25, 0.50, 0.75) if coupled else ()
+    holds = 4 if motion.fast else 6
+    lift_step = 0.003 if coupled else 0.024
+    if len(plan) + len(ramp) + holds + math.ceil(0.090 / lift_step) + 2 > motion.limit:
+        raise _Blocked("step_budget")
+    motion.execute_plan(plan)
+    q = plan[-1][0]
+    motion.step(q, opened)
+    for fraction in ramp:
+        motion.step(q, opened + fraction * (closed - opened))
+    for _ in range(holds):
+        motion.step(q, closed)
+    grasp = motion.tcp
+    if motion.obs.gripper_width_m is not None and motion.obs.gripper_width_m[0] <= closed + 0.001:
+        raise _Blocked("handle_not_clamped")
+    # The pre-lift frame relates the observed shaft to the actual encoders.
+    # Small increments limit the overturning moment on a spring-loaded jaw.
+    lift = _at_z(grasp, grasp.p[2] + 0.090)
+    poses = _line(grasp, lift, lift_step)
+    lift_plan = motion.plan((pose, closed) for pose in poses)
+    motion.execute_plan(lift_plan)
+    motion.step(*lift_plan[-1])
+    if motion.obs.gripper_width_m is not None and motion.obs.gripper_width_m[0] <= closed + 0.001:
+        raise _Blocked("handle_slipped")
+    if motion.tcp.p[2] < lift.p[2] - 0.020:
+        raise _Blocked("lift_stalled")
+    motion.tool = hook.in_tcp(obj.object_id, grasp)
+    return closed
+
+
 class PlanarPushingController(_Controller):
     """Single-arm tip controller. Supply the robot morphology or its kinematic chain."""
 
@@ -802,10 +1094,13 @@ class PlanarPushingController(_Controller):
         hal: RobotHAL,
         perceiver: ScenePerceiver,
         object_selector: ObjectSelector,
-        target_xy: np.ndarray,
+        target_xy: np.ndarray | Callable[[np.ndarray], np.ndarray],
         *,
         target_yaw: float | None = None,
         tool_spec: ToolFrameSpec | None = None,
+        hook_selector: ObjectSelector | None = None,
+        hook_max_x_m: float | None = None,
+        pad_to_tcp: Transform | None = None,
         mode: str = "push",
         max_strokes: int = 8,
         stroke_m: float = 0.09,
@@ -817,29 +1112,45 @@ class PlanarPushingController(_Controller):
         """Reconstruct after each stroke. Errors refer to the last measured scene.
 
         With feedback disabled, a completed blind stroke is reported as unverified.
-        A held tool keeps a fixed grip command throughout transport.
+        Supply a held tool or a flat hook to pick up within the same step
+        budget. The grip command stays fixed throughout transport.
+        A callable target maps each observed centre to the nearest goal point.
+        For a negative-X pull, hook_max_x_m limits the blade centre on descent.
         """
-        goal = _xy(target_xy)
+        fixed_goal = None if callable(target_xy) else _xy(target_xy)
         if mode not in _MODES or stroke_m <= 0 or min(pos_tol_m, yaw_tol_rad) < 0:
             raise ValueError("invalid push mode, stroke length or tolerance")
+        if hook_selector is not None and (tool_spec is not None or mode != "tool_pull"):
+            raise ValueError("hook pickup requires tool_pull and an empty hand")
         motion = _Motion(self, hal, max_steps, tool_spec)
-        radius = (
-            tool_spec.tip_radius_m
-            if tool_spec
-            else max(0.02, 0.5 * motion.hand.pad_width_m)
+        stick = motion.free_yaw and target_yaw is not None and mode == "push"
+        track_block = target_yaw is None and (
+            (tool_spec is None and mode in ("push", "pull")) or mode == "poke"
         )
-        width = motion.contact_width()
+        previous, last_travel = None, 0.0
         initial = error = math.inf
         yaw_error = 0.0
         strokes = 0
         try:
+            width = motion.contact_width()
+            if hook_selector is not None:
+                width = _pick_up_hook(
+                    motion, perceiver, hook_selector, pad_to_tcp or Transform.identity()
+                )
+            radius = (
+                motion.tool.tip_radius_m
+                if motion.tool else max(0.02, 0.5 * motion.hand.pad_width_m)
+            )
             while True:
-                scene, obj = motion.locate(perceiver, object_selector)
+                scene, obj = motion.locate(
+                    perceiver, object_selector, previous=previous, travel_m=last_travel
+                )
                 directed = False
-                if target_yaw is None:
+                if target_yaw is None and mode not in ("poke", "tool_pull"):
                     xy, yaw, half = extract_object_xy_yaw(obj)
                 else:
-                    xy, yaw, half, directed = _footprint(obj, directed=motion.free_yaw)
+                    xy, yaw, half, directed = _footprint(obj, directed=stick)
+                goal = _xy(target_xy(xy)) if callable(target_xy) else fixed_goal
                 error = float(np.linalg.norm(goal - xy))
                 if not strokes:
                     initial = error
@@ -850,6 +1161,13 @@ class PlanarPushingController(_Controller):
                     else 0.0
                 )
                 yaw_error = abs(turn)
+                if stick and not directed:
+                    # A rectangular fragment cannot certify the stem direction.
+                    # Translate using visible points until the crossbar reappears.
+                    yaw_error = math.inf
+                    turn = 0.0
+                    if error <= pos_tol_m:
+                        raise _Blocked("orientation_unconfirmed")
                 if error <= pos_tol_m and yaw_error <= yaw_tol_rad:
                     return motion.trace(
                         mode,
@@ -867,8 +1185,33 @@ class PlanarPushingController(_Controller):
                 if np.any(half <= 0) or obj.bbox_max[2] <= scene.table_z_m:
                     raise _Blocked("degenerate_footprint")
 
-                contacts: Iterable[tuple[Transform, Transform]] = ()
-                if not directed:
+                max_gap = 0.025
+                pull = None
+                if stick:
+                    contacts = _stick_contacts(
+                        obj, xy, yaw, half, goal - xy,
+                        turn,
+                        stroke_m, radius, 0.5 * (scene.table_z_m + obj.bbox_max[2]),
+                    )
+                elif mode == "tool_pull" and _flat_hook(motion.tool) and target_yaw is None:
+                    # The entire blade catches the far support plane of a
+                    # rotated cube. Track that plane all the way to the goal.
+                    pull = (goal - xy) / error
+                    shaft = np.r_[-pull, 0.0]
+                    rotation = np.column_stack((shaft, np.cross(-_UP, shaft), -_UP))
+                    far = np.min((obj.points[:, :2] - xy) @ pull) - radius
+                    contact = xy + far * pull
+                    if hook_max_x_m is not None:
+                        # Preserve clearance for the full blade thickness even
+                        # at the reach limit. Never lower on the near face.
+                        max_gap = min(max_gap, 0.065 + far, hook_max_x_m - contact[0])
+                        if max_gap < 0.004:
+                            raise _Blocked("unreachable_waypoint")
+                    z = 0.5 * (scene.table_z_m + obj.bbox_max[2])
+                    start = Transform(np.r_[contact - max_gap * pull, z], rotation)
+                    end = Transform(np.r_[contact + min(stroke_m, error) * pull, z], rotation)
+                    contacts = ((start, end),)
+                else:
                     direction = (
                         (goal - xy) / error
                         if error > 1e-6
@@ -887,46 +1230,23 @@ class PlanarPushingController(_Controller):
                         pusher_radius_m=radius,
                         table_z_m=scene.table_z_m,
                         obj_height_m=obj.bbox_max[2] - scene.table_z_m,
+                        follow_through_m=0.032 if motion.fast and strokes == 0 else 0.020,
                     )
                     contacts = ((start, end),)
-                stick = motion.free_yaw and target_yaw is not None
-                if stick:
-                    # A partially hidden crossbar can look rectangular. Keep
-                    # the box contact first and still try the visible outline.
-                    geometry = (
-                        obj,
-                        xy,
-                        yaw,
-                        half,
-                        goal - xy,
-                        turn,
-                        stroke_m,
-                        radius,
-                        0.5 * (scene.table_z_m + obj.bbox_max[2]),
-                    )
-                    contacts = chain(contacts, _stick_contacts(*geometry))
-                try:
-                    plan = _plan_stroke(motion, scene, obj, contacts, radius, mode, width)
-                except _Blocked as exc:
-                    if (
-                        not stick
-                        or mode != "push"
-                        or motion.limit - motion.steps < 8
-                        or str(exc) not in ("step_budget", "unreachable_waypoint")
-                    ):
-                        raise
-                    # Still preflight all joint increments and the full withdrawal.
-                    plan = _plan_stroke(
-                        motion,
-                        scene,
-                        obj,
-                        _stick_contacts(*geometry, corrective=True),
-                        radius,
-                        mode,
-                        width,
-                        compact=True,
-                    )
-                motion.execute_plan(plan)
+                plan = _plan_stroke(
+                    motion, scene, obj, contacts, radius, mode, width,
+                    compact=motion.fast and (stick or (mode == "poke" and strokes > 0)),
+                    brisk=stick and _centred_sweep(yaw_error, error),
+                    goal_xy=goal, max_hook_gap_m=max_gap,
+                )
+                if pull is not None:
+                    _execute_hook_pull(motion, plan, obj, pull)
+                else:
+                    motion.execute_plan(plan)
+                if track_block:
+                    previous, last_travel = obj, min(stroke_m, error)
+                    if mode == "poke":
+                        last_travel += 0.032 if not strokes else 0.020
                 strokes += 1
                 if mode == "poke":
                     # Let the arm settle before taking the final observation.
@@ -935,7 +1255,28 @@ class PlanarPushingController(_Controller):
                             break
                         motion.step(*plan[-1])
                 if motion.tip.p[2] <= obj.bbox_max[2]:
-                    raise _Blocked("withdrawal_blocked")
+                    # A glancing contact can leave the stick laterally offset or
+                    # lagging a fast PD lift. Lift cleanly from the measured xy.
+                    if stick and motion.fast and motion.steps < motion.limit:
+                        tip = motion.tip
+                        lift = Transform(tip.p + 0.045 * _UP, tip.R)
+                        retry = motion.plan([(lift, width)])
+                        motion.execute_plan(retry)
+                        for _ in range(3):
+                            if motion.tip.p[2] > obj.bbox_max[2] or motion.steps >= motion.limit:
+                                break
+                            motion.step(*retry[-1])
+                        if motion.tip.p[2] <= obj.bbox_max[2] and motion.steps < motion.limit:
+                            tip2 = motion.tip
+                            lift2 = Transform(np.array([tip2.p[0], tip2.p[1], obj.bbox_max[2] + 0.025]), tip2.R)
+                            retry2 = motion.plan([(lift2, width)])
+                            motion.execute_plan(retry2)
+                            for _ in range(3):
+                                if motion.tip.p[2] > obj.bbox_max[2] or motion.steps >= motion.limit:
+                                    break
+                                motion.step(*retry2[-1])
+                    if motion.tip.p[2] <= obj.bbox_max[2]:
+                        raise _Blocked("withdrawal_blocked")
                 if not closed_loop:
                     raise _Blocked("open_loop_unverified")
         except _Blocked as exc:

@@ -1,66 +1,67 @@
 English | [简体中文](README.zh-CN.md)
 
-# RUA · Universal Single-Arm Manipulation Engine
+# RUA · Universal Single- & Dual-Arm Manipulation Engine
 
 [![CI](https://github.com/YichengDraw/RUA/actions/workflows/ci.yml/badge.svg)](https://github.com/YichengDraw/RUA/actions/workflows/ci.yml)
+[![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-1f6feb.svg)](https://github.com/YichengDraw/RUA/releases/tag/v1.0.0)
 [![License Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-25538a.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab.svg)](pyproject.toml)
 [![Zero-Privilege](https://img.shields.io/badge/Zero--Privilege-Sensor%20HAL-087f6c.svg)](docs/ARCHITECTURE.md)
 
-**Drop-in, zero-calibration manipulation for any single-arm robot—beyond pick-and-place.** Feed RUA a URDF/MJCF description, noisy RGB-D frames, and joint encoders (zero simulator privileges) to execute **prehensile grasp/place**, **articulated screw-axis manipulation**, **tight-clearance compliant mating**, and **non-prehensile pushing, uprighting & tool use**, or compose all four modes live with any LLM agent.
+**Drop-in, zero-calibration manipulation for any single- or dual-arm robot.** Feed RUA a URDF/MJCF description, noisy RGB-D frames, and joint encoders (zero simulator privileges) to execute **prehensile grasp/place (M1)**, **online screw-axis articulation (M2)**, **tight-clearance compliant mating (M3)**, **non-prehensile pushing, uprighting & tool use (M4)**, and **coordinated dual-arm bimanual manipulation (M5)**—complete with **closed-loop multi-turn LLM replanning**, **open-vocabulary VFM grounding**, and an **offline HTML5 Studio receipt inspector**.
 
-- **M1 · Zero-Calibration Grasp/Place & 500 Hz Recovery (G1–G3)** — Online wiring & markerless camera calibration restores placement from `0% -> 92% / 80%`; 3D ESDF planning hits **88.0%** on MuJoCo (**23.7× faster** than MPLib, **3.9× gentler** than top-down) and **85.0%** on ManiSkill 3.0; live recovery recovers **40/40 (100%)** disturbances in **50–200 ms** (`0` false alarms).
-- **M2 · Online Screw-Axis Articulation (G5)** — Identifies unknown 1-DoF prismatic/revolute joints from RGB-D + encoder probing with **30/30 (100%)** type accuracy (`0.02°–0.06°` axis error on doors/valves), reaching **28/30 (93.3%)** across Panda & XArm7 (**15/15 = 100%** on XArm7; hinged doors **8/10 = 80%** vs `1/10 = 10%` blind pull, **+70 pp**).
-- **M3 · Tight-Clearance Compliant Mating (G6)** — Guarded touchdown + Archimedean spiral search + compliant relaxation + wedge backoff seats 1.5 mm clearance pegs under noisy D435 at **7/10 (70.0%)** vs `1/10 (10.0%)` open-loop (**+60 pp**), with XArm7 hitting **5/5 (100%)** (`45.0 mm` depth, `0.8 mm` radial error, `0.0°` tilt vs `0/5`).
-- **M4 · Non-Prehensile Manipulation & Chained LLM Agents (G7–G8)** — Closed-loop planar pushing hits **5/5 (100%)** vs `0/5` open-loop on 15 cm ungraspable slabs, uprighting hits **4/5 (80%, `0.00°` tilt)**, ManiSkill 3.0 hits `PullCube 80% / PushCube 60% / PokeCube 40%`; live **Codex `gpt-6.2-sol`** composes 4-stage cross-mode workshop tasks **5/5 (100%)** first-shot (`0` errors) and matches the oracle's physical completion (**2/5 = 40%**, Stages 1–3 up to **5/5**).
+- **M5 · Dual-Arm Bimanual Coordination (G9)** — Capsule-pair inter-arm collision checking (`DualArmCollisionChecker`) + `BimanualCoordinator` across `Dual-Panda` & `Dual-XArm7` at 500 Hz hits **15/30 (50.0%)** vs **1/30 (3.3%)** single-arm (**+46.7 pp**, `0` inter-arm collisions): handoff **9/10 (90%, Dual-XArm7 5/5 = 100%)** vs `0/10`, coupled rigid-bar dual-carry **5/10 (50%, Dual-Panda 4/5 = 80% at `0.0°` tilt)** vs `0/10`, and stabilized mating cutting loose-socket drift by **`13.3 mm`** (`20.5 -> 7.3 mm`).
+- **Closed-Loop Agentic Replanning & 4-Stage Workshop (G8, G10)** — `AgenticSession` runs `observe -> plan -> execute -> verify -> replan` over zero-privilege scene diffs: mock **10/10 (100%)** vs **0/10 (0%)** single-shot (**+100 pp**), live **Codex `gpt-6.2-sol`** **5/6 (83.3%)** (`surprise_two_zone_relocate` **3/3 = 100%** vs `1/3`), and **3/3 (100%)** full 4-stage physical completion on the G8 workshop (`44.0 mm` depth, `0.88 mm` rad err, `0.0°` tilt, `0.00 mm` final drawer).
+- **Open-Vocab VFM Grounding & Offline Studio (G11, `rua studio`)** — Multi-view CLIP/SigLIP reranking fused with 3D clustering boosts ManiSkill YCB clutter top-1 **`60.0% -> 83.3%` (+23.3 pp)**, halves centroid error (`161.6 -> 77.3 mm`, **-52.2%**), and lifts closed-loop pick success **`33.3% -> 50.0%` (+16.7 pp)** with zero regression on relational geometry (`88.9%`); `rua studio` exports zero-dependency SHA-256-verified HTML5 inspection reports.
+- **Upgraded M1–M4 Core Mastery (G1–G7 fresh holdout `seeds 300–304`)** — 5-morphology zero-calibration **44/45 (97.8%)** (`Nominal 100%`, `Wiring+ 100%`, `Camera+ 93.3%`), MuJoCo clutter **23/25 (92.0%)**, 500 Hz live recovery **20/20 (100%)**, XArm7 articulation **15/15 (100%)** (`0.012°–0.063°` axis err), 1.5 mm MuJoCo mating **8/10 (80.0%)** vs `1/10`, and MuJoCo non-prehensile **12/15 (80.0%)** (`push 5/5`, `upright 5/5 at 0.00°`, `L-hook 2/5`).
 
-[Quickstart](#5-minute-quickstart) · [Holdout Results](#verified-holdout-results) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks & SHA-256 Ledger](docs/BENCHMARKS.md) · [Roadmap](ROADMAP.md)
+[Quickstart](#5-minute-quickstart) · [Holdout Results](#verified-holdout-results-v100) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks & SHA-256 Ledger](docs/BENCHMARKS.md) · [Roadmap](ROADMAP.md)
 
-## Visual Showcase (`v0.3.0`)
+## Visual Showcase (`v1.0.0`)
 
-All clips run live 500 Hz MuJoCo physics with noisy D435 RGB-D and pass independent post-settle physical audits (full 20 fps MP4 videos are attached to the [`v0.3.0` Release](https://github.com/YichengDraw/RUA/releases/tag/v0.3.0)).
+All clips run live 500 Hz MuJoCo physics with noisy RealSense D435 RGB-D and pass independent post-settle physical audits (full 20 fps H.264 MP4 videos and the interactive offline `rua_v10_studio.html` report are attached to the [`v1.0.0` Release](https://github.com/YichengDraw/RUA/releases/tag/v1.0.0)).
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/articulated_screw.png" alt="Online screw-axis identification opening drawer, hinged door, and rotary valve" width="100%"><br>
-      <strong>M2 · Online screw-axis articulation.</strong> Panda opens a drawer (<code>177 mm</code>) and hinged door (<code>68.5°</code>, <code>0.08°</code> axis err); XArm7 turns a valve (<code>103.1°</code>, <code>0.03°</code> err) — 3/3 passed.
+      <img src="docs/assets/bimanual_mastery_v10.png" alt="Dual-Panda handoff, coupled rigid-bar dual-carry over a 12 cm divider, and stabilized 1.5 mm peg insertion" width="100%"><br>
+      <strong>M5 · Dual-arm bimanual mastery.</strong> Dual-Panda executes cross-workspace handoff (<code>38.3 mm</code>, 202 shared-hold substeps), rigid bar carry over a 12 cm divider (<code>14.8 mm</code>, <code>0.0°</code> tilt), and stabilized 1.5 mm insertion (<code>54 mm</code> depth, <code>1.7 mm</code> rad) — 3/3 passed, zero inter-arm collisions.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/tight_mating.png" alt="Panda and XArm7 inserting 1.5 mm clearance peg using spiral search" width="100%"><br>
-      <strong>M3 · 1.5 mm tight-clearance mating.</strong> Guarded touchdown + Archimedean spiral search seats pegs on Panda and XArm7 to <code>45 mm</code> depth and <code>0.0°</code> tilt under D435 noise (2/2 passed).
+      <img src="docs/assets/agentic_surprise_v10.png" alt="Panda detecting a surprise blocker and replanning across two turns to clear the pad and place the target" width="100%"><br>
+      <strong>G10 · Closed-loop agentic replanning.</strong> Panda detects an unexpected obstacle on the primary target zone via structured zero-privilege scene diffs and replans across 2 turns to clear the pad and place the red box (<code>8.3 mm</code> err, <code>26.0 N</code> peak).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/nonprehensile_modes.png" alt="Closed-loop pushing an ungraspable 15 cm slab and uprighting a fallen peg" width="100%"><br>
-      <strong>M4 · Non-prehensile push &amp; uprighting.</strong> Closed-loop visual-servoing pushes a 15 cm ungraspable slab to the pad, then pivots a fallen peg vertical to <code>0.00°</code> tilt (<code>12.3 N</code> peak, 2/2 passed).
+      <img src="docs/assets/chained_workshop_v10.png" alt="Four-stage chained workshop: open drawer, grasp peg, spiral-mate into blue socket, close drawer" width="100%"><br>
+      <strong>G8 · 4-stage cross-mode workshop.</strong> One bounded DSL program opens the drawer, grasps the exposed red peg, spiral-mates it into the 1.5 mm socket (<code>44 mm</code> depth), and closes the drawer cleanly — live <code>gpt-6.2-sol</code> hits <strong>3/3 (100%)</strong> on holdout.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/chained_workshop_agent.png" alt="Four-stage chained workshop: open drawer, grasp peg, spiral-mate into socket, close drawer" width="100%"><br>
-      <strong>G8 · 4-stage cross-mode workshop.</strong> One bounded DSL program opens the drawer (<code>176 mm</code>), senses and grasps the red peg, spiral-mates it (<code>44 mm</code>, <code>1.4 mm</code> rad, <code>0.0°</code> tilt), and closes the drawer to <code>0 mm</code>.
+      <img src="docs/assets/nonprehensile_tool_v10.png" alt="L-hook tool pull, 15 cm slab closed-loop push, and fallen-peg uprighting" width="100%"><br>
+      <strong>M4 · Non-prehensile pushing, uprighting &amp; L-hook tool.</strong> L-hook pull (<code>0.0 mm</code> err), 15 cm ungraspable slab push (<code>0.0 mm</code> err), and fallen-peg uprighting (<code>0.00°</code> tilt) — 3/3 passed under noisy D435 depth.
     </td>
   </tr>
 </table>
 
 <details>
-<summary>Core Grasp &amp; Place + 500 Hz Live Recovery Showcase (<code>v0.2</code>)</summary>
+<summary>Articulation, Tight Mating, Core Grasp/Place &amp; Live Recovery Showcases (<code>v0.2–v0.3</code>)</summary>
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/cross_embodiment.png" alt="Four arms at different stages of a tabletop transfer" width="100%"><br>
-      <strong>Four hands, one engine.</strong> Panda, XArm7, Sawyer, and 3-finger Jaco all pass the physical audit (4/4).
+      <img src="docs/assets/articulated_screw.png" alt="Online screw-axis identification opening drawer, hinged door, and rotary valve" width="100%"><br>
+      <strong>M2 · Online screw-axis articulation.</strong> Panda opens a drawer (<code>177 mm</code>) and hinged door (<code>68.5°</code>); XArm7 turns a valve (<code>103.1°</code>) — 3/3 passed.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/assets/shelf_6dof.png" alt="Panda approaches the cylinder from the side and reaches into a shelf" width="100%"><br>
-      <strong>6-DoF side grasp under a ceiling.</strong> Panda places the cylinder on the middle shelf (<code>18.95 N</code> peak).
+      <img src="docs/assets/tight_mating.png" alt="Panda and XArm7 inserting 1.5 mm clearance peg using spiral search" width="100%"><br>
+      <strong>M3 · 1.5 mm tight-clearance mating.</strong> Guarded touchdown + Archimedean spiral search seats pegs on Panda and XArm7 to <code>45 mm</code> depth and <code>0.0°</code> tilt (2/2 passed).
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/clutter_esdf.png" alt="Panda transports a red box across a divider" width="100%"><br>
-      <strong>3D ESDF over a 22 cm divider.</strong> Collision-free arm + held-object transport from noisy depth alone.
+      <img src="docs/assets/cross_embodiment.png" alt="Four arms at different stages of a tabletop transfer" width="100%"><br>
+      <strong>Four hands, one engine.</strong> Panda, XArm7, Sawyer, and 3-finger Jaco all pass the physical audit (4/4).
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/live_recovery.png" alt="Drop injected at 2.30 s, detected at 2.35 s, recovered by the final frame" width="100%"><br>
@@ -71,32 +72,30 @@ All clips run live 500 Hz MuJoCo physics with noisy D435 RGB-D and pass independ
 
 </details>
 
-## Verified Holdout Results
+## Verified Holdout Results (`v1.0.0`)
 
-Every metric comes from sealed runs on untouched holdout seeds (`100–119` / `200–209`) audited externally at 500 Hz (MuJoCo) or native task checks (ManiSkill 3.0), with full tables, failure modes, and canonical SHA-256 receipts in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Every `v1.0.0` metric comes from **fresh, untouched sealed holdout seeds (`300–304` / `300–302`)** audited externally at 500 Hz (MuJoCo) or native task checks (ManiSkill 3.0). Full per-scene breakdowns, historical `v0.2–v0.3` runs, honest failure analyses, and canonical SHA-256 receipts live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-### Universal Manipulation Modes (`G5–G8`, `v0.3.0`, seeds `100–104`)
+### `v1.0.0` Frontier Gauntlets (`G9–G11`, seeds `300–304` / `300–302`)
 
-| Benchmark | RUA (`v0.3.0`) | Ablation / Baseline | Key Physical Precision |
+| Benchmark | RUA (`v1.0.0`) | Paired Baseline / Ablation | Key Physical & Semantic Signal |
 | --- | --- | --- | --- |
-| **G5 · Articulation** (60 eps, Panda & XArm7) | **28/30 (93.3%)** · XArm7 **15/15 (100%)** · Panda **13/15 (86.7%)** | Blind pull **19/30 (63.3%)** · Doors **1/10 (10%)** vs RUA **8/10 (80%)** | **30/30 (100%)** joint-type ID; **`0.02°–0.06°`** door/valve axis err; XArm7 door force `340.7 -> 207.2 N` |
-| **G5 · Zero-Shot 6-DoF YAM** (12 eps) | Drawer **2/3** · Door **1/3** (`0.009°` axis err) | Blind pull Drawer 2/3 · Door **0/3** | Zero-shot 6-DoF transfer without tuning |
-| **G6 · Tight Mating · MuJoCo** (20 eps, 1.5 mm) | **7/10 (70.0%)** · XArm7 **5/5 (100%)** · Panda **2/5 (40%)** | Open-loop direct **1/10 (10.0%)** (XArm7 **0/5**) | XArm7: **`45.0 mm`** depth, **`0.8 mm`** radial err, **`0.0°`** tilt |
-| **G6 · Tight Mating · ManiSkill 3.0** (20 eps) | `PegInsertionSide` **0/5** · `PlugCharger` **0/5** (searches 17 / 75 spiral pts) | Open-loop **0/5** · **0/5** (`blocked_at_entry`) | Open frontier: 100/200-tick horizon too short for 0.5 mm side search |
-| **G7 · Non-Prehensile · MuJoCo** (20 eps) | Push **5/5 (100%)** · Upright **4/5 (80%)** · L-Hook **0/5** | Open-loop push **0/5 (0%)** | **+100 pp** on 15 cm slab; `0.00°` tilt on passing upright trials |
-| **G7 · Non-Prehensile · ManiSkill 3.0** (30 eps) | `PullCube` **4/5 (80%)** · `PushCube` **3/5 (60%)** · `PokeCube` **2/5 (40%)** | `PullCubeTool` / `LiftPegUpright` / `PushT` **0/5** | Zero-privilege tool-tip frame (`PokeCube`) & closed-loop push/pull |
-| **G8 · 4-Stage Chained Workshop** (15 eps) | Mock: S1–S3 **5/5 (100%)**, Full 4/4 **2/5 (40%)**<br>**Codex `gpt-6.2-sol`**: Comp **5/5 (100%)**, Full **2/5 (40%)** (`13.09 s`)<br>**DSH `deepseek-flash`**: `0 ProgramError`, Full **1/5 (20%)** (`23.97 s`) | 0 execution errors across all 15 live episodes | Seated pegs reach **`44.0 mm`** depth, **`0.2–1.4 mm`** radial err, **`0.0°`** tilt; Stage 4 close reach is main bottleneck |
+| **G9 · Dual-Arm Bimanual** (60 eps, `Dual-Panda` & `Dual-XArm7`, 500 Hz) | **15/30 (50.0%)** · Handoff **9/10 (90%)** (`XArm7 5/5`, `Panda 4/5`) · Dual-carry **5/10 (50%)** (`Panda 4/5`) · Stabilized insert **1/10 (10%)** | Single-arm **1/30 (3.3%)** (Handoff `0/10`, Carry `0/10`, Unassisted `1/10`) | **+46.7 pp** overall, **`0` inter-arm collisions** (`>= 50.7 mm` handoff); Panda carry **`0.0°` tilt** vs `12.6°`; stabilized insert cuts socket drift **`20.5 -> 7.3 mm`** (`-13.3 mm`) |
+| **G10 · Agentic Surprise Workshop** (Mock + Live LLMs, 500 Hz) | Mock **10/10 (100%)**<br>**DSH `deepseek-flash`** **6/6 (100%)** (`6.4 mm` err)<br>**Codex `gpt-6.2-sol`** **5/6 (83.3%)** (`two_zone` **3/3**) | Single-shot: Mock **0/10 (0%)** · `deepseek-flash` **5/6 (83.3%)** · `gpt-6.2-sol` **4/6 (66.7%)** (`two_zone` 1/3) | **+100 pp** (mock) & **+66.7 pp** on multi-object surprise relocation; `6.4–9.6 mm` vs `67.4–69.9 mm` XY err |
+| **G11 · Open-Vocab VFM Grounding** (96 paired queries, CLIP ViT-B/32) | YCB clutter: Top-1 **25/30 (83.3%)**, Pick **15/30 (50.0%)**, err **`77.3 mm`**<br>MuJoCo relational: **16/18 (88.9%)**, err `30.9 mm` | Geometry-only: YCB Top-1 **18/30 (60.0%)**, Pick **10/30 (33.3%)**, err `161.6 mm`<br>MuJoCo relational: **16/18 (88.9%)**, err `30.9 mm` | **+23.3 pp** top-1, **-52.2%** centroid error, **+16.7 pp** closed-loop pick success, `0` regression on relational geometry |
 
-### Core Grasp/Place & Self-Healing Agents (`G1–G4`)
+### Upgraded Core & Universal Single-Arm Gauntlets (`G1–G8`, fresh seeds `300–304` / `300–302`)
 
-| Benchmark | RUA | Baseline / Ablation | Speed & Force Advantage |
+| Benchmark | RUA (`v1.0.0`) | Paired Baseline / Ablation | Precision, Speed & Honest Limits |
 | --- | --- | --- | --- |
-| **G1 · 5 Morphologies** (125 eps) | Nominal **92%** · Wiring **92%** · Camera **80%** | Uncalibrated **0%** / **0%** | Wiring peak force `8869 N -> 21.5 N` |
-| **G1 · 10 Robots** (100 eps) | Nominal / Wiring / Camera each **45%** (9/20) | Uncalibrated **0%** / **0%** | Exposes 5 upstream MJCF limits honestly |
-| **G2 · MuJoCo** (100 eps) | **88.0%** (22/25) | MPLib 0.1.1 **84.0%** · Top-down A **44.0%** | **23.7× faster** planning (`58.2` vs `1379.7 ms`), **3.9× gentler** (`46.7` vs `181.0 N`) |
-| **G2 · ManiSkill 3.0** (160 eps) | **85.0%** (34/40: PickCube 10/10, Stack 10/10, YCB 14/20) | MPLib **85.0%** · A **72.5%** | **6.1× faster** planning (`4.6` vs `28.0 ms`) across 16 unseen YCB shapes |
-| **G3 · Live Recovery** (150 eps) | Recovery ON **40/40 (100%)** · **50–200 ms** detect | Recovery OFF **0/40** · Open-loop **0/40** | **0** false alarms (30 nominal), peak force `204.4 N -> 19.2 N` |
-| **G4 · Self-Healing LLM Agents** | Codex `gpt-6.2-sol` **6/6 (100%)** (`8.28 s`) · DeepSeek/DSH **14/15 (93.3%)** | Without v0.2.1 repair **9/15 (60.0%)** (`5 ProgramError`) | **+33.3 pp** · **0/30 `ProgramError`** · 3/3 (100%) 1-shot compiler repairs |
+| **G1 · Cross-Embodiment** (150 eps, 10 robots × seeds `300–302`) | 5 core arms **44/45 (97.8%)** (`Nominal 15/15`, `Wiring+ 15/15`, `Camera+ 14/15`)<br>All 10 arms: `15/30 / 15/30 / 14/30` | Uncalibrated: Wiring `0/15`, Camera `5/15` (5 core); Wiring `0/30` (10 arms) | **+9.8 pp** vs `v0.3.0`; `Panda/XArm7/Sawyer/Jaco` **9/9 (100%)** each; honestly exposes 5 upstream MJCF asset limits |
+| **G2 · Clutter & Native Tasks** (140 eps, seeds `300–304`) | MuJoCo **23/25 (92.0%)** (`tabletop/clutter/shelf/bin 5/5`, `divider 3/5`)<br>ManiSkill: `PickCube 5/5 (100%)`, `StackCube 2/5 (40%)` | MuJoCo Top-down A **11/25 (44.0%)** (`shelf/bin 0/5`) · Joint-RRT B **22/25 (88.0%)** | **+48.0 pp** & **2.9× gentler** (`52.1 vs 149.2 N`) vs top-down; see `docs/BENCHMARKS.md` for `v0.2` 160-ep MPLib table |
+| **G3 · Live 500 Hz Recovery** (40 eps, 4 disturbances, seeds `300–304`) | Recovery ON **20/20 (100.0%)** (`drop / knock / bump / rewire` 5/5 each) | Recovery OFF **0/20 (0.0%)** | **`9.8 mm`** XY err, **10.7× gentler** peak force (`22.0 vs 234.0 N`), `50 ms` drop/bump detection |
+| **G4 · Self-Healing Agent DX** (seeds `300–304` / `300–302`) | Mock **15/15 (100%)** · **Codex `gpt-6.2-sol`** **9/9 (100%)** · **DSH `deepseek-flash`** **9/9 (100%)** | `0` execution errors, `0` `ProgramError` across all 33 episodes | Live ready **`8.29–10.86 s`** (`gpt-6.2-sol`) / **`9.64–23.51 s`** (`deepseek-flash`), `8.9–10.6 mm` XY err |
+| **G5 · Screw-Axis Articulation** (90 eps, Panda, XArm7 & YAM) | `Panda + XArm7` **26/30 (86.7%)** (`XArm7` **15/15 = 100%**, `Panda` **11/15 = 73.3%**) · 6-DoF `i2rt_yam` door **2/5** | Blind pull: `Panda + XArm7` **20/30 (66.7%)** · Doors **1/10 (10%)** vs RUA **7/10 (70%)** · YAM door `0/5` | **+60.0 pp** on hinged doors; **`0.011°–0.063°`** door/valve screw-axis error; XArm7 door force `335.7 -> 206.6 N` |
+| **G6 · Tight-Clearance Mating** (40 eps, 1.5 mm & ManiSkill) | MuJoCo **8/10 (80.0%)** (`XArm7 5/5`, `Panda 3/5`) · ManiSkill `0/10` | MuJoCo open-loop **1/10 (10.0%)** (`XArm7 0/5`) · ManiSkill `0/10` | **+70.0 pp** in MuJoCo (`XArm7 45.0 mm` depth, `0.77 mm` rad, `0.0°` tilt); ManiSkill horizon remains open frontier |
+| **G7 · Non-Prehensile & Tools** (50 eps, MuJoCo & ManiSkill) | MuJoCo **12/15 (80.0%)** (`push 5/5`, `upright 5/5`, `L-hook 2/5`)<br>ManiSkill **12/30 (40.0%)** (`PushCube 4/5`, `PullCube 4/5`, `PokeCube 2/5`, `LiftPegUpright 2/5`) | MuJoCo open-loop push **0/5 (0%)** (`PullCubeTool/PushT 0/5` honest frontier) | **+20 pp** MuJoCo & **+10 pp** ManiSkill vs `v0.3.0`; upright **`0.00°`** tilt (`12.45 N`); L-hook `0% -> 40%` |
+| **G8 · 4-Stage Workshop Agent** (500 Hz MuJoCo, Panda) | Mock **3/5 (60.0%)** (comp `5/5`)<br>**Codex `gpt-6.2-sol`** **3/3 (100.0%)** full 4-stage<br>**DSH `deepseek-flash`** **0/3 (0%)** (comp `1/3`) | `0` execution errors across all 11 episodes (`gpt-6.2-sol` ready **`10.21 s`**) | Live `gpt-6.2-sol`: **`44.0 mm`** depth, **`0.88 mm`** rad err, **`0.0°`** tilt, **`0.00 mm`** final drawer |
 
 ## 5-Minute Quickstart
 
@@ -107,10 +106,10 @@ pip install -e .
 python examples/quickstart_agent.py
 ```
 
-### 2. Universal Manipulation in MuJoCo (`M1–M4`)
+### 2. Single-Arm Universal Manipulation (`M1–M4`) & Open-Vocab VFM Grounding
 
 ```sh
-pip install -e '.[mujoco]'
+pip install -e '.[mujoco]'          # add '.[mujoco,vfm]' for CLIP/SigLIP grounding
 python examples/quickstart_mujoco.py
 ```
 
@@ -118,6 +117,7 @@ python examples/quickstart_mujoco.py
 from contextlib import closing
 from rua import UniversalManipulationEngine
 from rua.morphology import MorphologyAnalyzer
+from rua.perception import OpenVocabGrounder
 from rua.sim import MuJoCoHAL
 
 arm = MorphologyAnalyzer.from_mjcf("path/to/panda.xml")[0]
@@ -125,9 +125,10 @@ with closing(MuJoCoHAL(
     "path/to/panda.xml", scene_type="articulated_door", noise="realsense_d435", seed=0
 )) as hal:
     hal.reset()
-    engine = UniversalManipulationEngine(hal, arm)
-
-    # M1: pick_and_place("red box", target_xy=[0.38, 0.22])
+    engine = UniversalManipulationEngine(
+        hal, arm, grounder=OpenVocabGrounder(vfm_model="openai/clip-vit-base-patch32")
+    )
+    # M1: engine.pick_and_place("mustard bottle", target_xy=[0.38, 0.22])
     # M2: online screw-axis identification & compliant tracking
     trace = engine.articulate("handle", target_displacement=0.18, mode="auto")
     # M3: engine.mate("red", "socket", target_depth_m=0.032)
@@ -135,22 +136,41 @@ with closing(MuJoCoHAL(
 print(trace.success, trace.joint_type, trace.axis_estimate)
 ```
 
-### 3. Live Cross-Mode Agent Composition (`compile_retries=1`)
+### 3. Coordinated Dual-Arm Bimanual Manipulation (`M5`)
 
 ```python
-from rua import Session
+from contextlib import closing
+from rua import BimanualCoordinator
+from rua.bimanual import DualArmMuJoCoHAL
+from rua.morphology import MorphologyAnalyzer
+
+arm = MorphologyAnalyzer.from_mjcf("path/to/panda.xml")[0]
+with closing(DualArmMuJoCoHAL(
+    "path/to/panda.xml", scene_type="bimanual_dual_carry", noise="realsense_d435", seed=0
+)) as hal:
+    hal.reset()
+    coord = BimanualCoordinator(hal, [arm, arm])
+    # Supports coord.handoff(...), coord.dual_carry(...), and coord.stabilize_and_insert(...)
+    result = coord.dual_carry("red bar", target_xy=[0.46, 0.0])
+print(result.success, result.min_inter_arm_clearance_m)
+```
+
+### 4. Closed-Loop Multi-Turn Agentic Session & Offline Studio Inspector
+
+```python
+from rua import AgenticSession, Session
 from rua.providers import CodexCLIProvider, MockProvider, OpenAICompatibleProvider
 
-plan = """
-sense()
-articulate("handle", target_mm=180)
-sense()
-grasp("red", squeeze_mm=3)
-mate("socket", search_radius_mm=15, depth_mm=32)
-articulate("handle", target_mm=-180)
-"""
-# engine.registry() exposes all 11 manipulation primitives + EventPolicy hooks;
-# compile_retries=1 feeds line-numbered compiler diagnostics back off the HAL thread.
+# Single-shot / event-driven bounded DSL with compile_retries=1:
+#   Session(provider=CodexCLIProvider(), hal=hal, compile_retries=1)
+# Multi-turn observe -> plan -> execute -> verify -> replan over zero-privilege scene diffs:
+#   AgenticSession(engine=engine, provider=provider, max_turns=4).run("Place the red box on zone A")
+```
+
+Inspect any folder of sealed JSON receipts offline—with client-side SHA-256 verification, 3D trajectories, and multi-turn agentic diffs:
+
+```sh
+rua studio path/to/receipts/ --export rua_studio_report.html
 ```
 
 | Provider | Configuration |
@@ -159,7 +179,7 @@ articulate("handle", target_mm=-180)
 | `CodexCLIProvider(effort="low")` | Set `RUA_CODEX_COMMAND` (stdio app-server command) and `RUA_MODEL`. |
 | `MockProvider([plan, ...])` | Scripted offline plans for deterministic tests and demos. |
 
-### 4. Plug in Real Hardware (LeRobot / ROS 2)
+### 5. Plug in Real Hardware (LeRobot / ROS 2)
 
 ```python
 from rua import register_hal
@@ -177,13 +197,14 @@ Both bridges inherit `SafetyWatchdog` and support entry-point plugin discovery (
 
 ```mermaid
 flowchart LR
-    H["RobotHAL<br/>(Noisy RGB-D + Encoders)"] --> M["Morphology &<br/>Online Calibration"]
-    M --> V["Perception & 3D ESDF<br/>+ 500 Hz Recovery"]
-    V --> E["UniversalManipulationEngine<br/>M1 Grasp/Place · M2 Screw-ID<br/>M3 Spiral Mate · M4 Push/Tool"]
-    E --> A["Bounded 11-Primitive DSL<br/>+ Self-Healing LLM Agent"]
+    H["Single- / Dual-Arm RobotHAL<br/>(Noisy RGB-D + Encoders)"] --> M["Morphology &<br/>Online Calibration"]
+    M --> V["3D Scene + Open-Vocab VFM<br/>& 3D ESDF + 500 Hz Recovery"]
+    V --> E["UniversalManipulationEngine (M1–M4)<br/>+ BimanualCoordinator (M5)"]
+    E --> A["Bounded 11-Primitive DSL<br/>+ AgenticSession Replanning"]
+    A --> S["Canonical SHA-256 Receipts<br/>+ Offline rua studio HTML5"]
 ```
 
-- **Zero Privilege** — Ground-truth object poses, masks, joint axes, and contacts never enter any controller; [the AST firewall](tests/unit/test_hygiene.py) enforces strict two-zone dependencies (`rua` core requires only stdlib + NumPy).
-- **Two Clocks** — 500 Hz physics and local recovery stay live on the HAL thread while LLM planning and compiler-guided repair run asynchronously off-HAL.
+- **Zero Privilege** — Ground-truth object poses, masks, joint axes, and contacts never enter any controller; [the AST firewall](tests/unit/test_hygiene.py) enforces strict two-zone dependencies (`rua` core requires only stdlib + NumPy across 74 Python modules).
+- **Two Clocks** — 500 Hz physics and local recovery stay live on the HAL thread while LLM planning, compiler-guided repair, and multi-turn agentic replanning run asynchronously off-HAL.
 
 [Architecture](docs/ARCHITECTURE.md) · [Benchmarks & Reproduction](docs/BENCHMARKS.md) · [Roadmap](ROADMAP.md) · [Apache-2.0 License](LICENSE)

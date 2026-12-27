@@ -94,6 +94,9 @@ class _SerialKinematics:
         self._j_origin_R = [j.origin.R.copy() for j in morphology.arm_joints]
         self._j_axes = [normalize(j.axis) for j in morphology.arm_joints]
         self._j_is_prismatic = [j.joint_type == "prismatic" for j in morphology.arm_joints]
+        self._rotary = np.array([
+            j.joint_type in ("revolute", "continuous") for j in morphology.arm_joints
+        ], dtype=bool)
         self._j_K = [
             np.array(
                 [
@@ -340,6 +343,17 @@ class _SerialKinematics:
                 J[3:, i] = axes[i]
         return J
 
+    def nearest_equivalent_q(self, q: np.ndarray, q_ref: np.ndarray) -> np.ndarray:
+        """Choose an in-limit encoder branch without changing the physical pose."""
+        q = np.asarray(q, dtype=np.float64).reshape(self.dof)
+        ref = np.asarray(q_ref, dtype=np.float64).reshape(self.dof)
+        # Constrain the integer turn count. Clipping the angle itself would
+        # change the pose, and the closest unconstrained turn may be out of range.
+        lo = np.ceil((self.lower - q) / math.tau)
+        hi = np.floor((self.upper - q) / math.tau)
+        turns = np.clip(np.rint((ref - q) / math.tau), lo, hi)
+        return np.where(self._rotary & (lo <= hi), q + math.tau * turns, q)
+
     def solve_ik(
         self,
         target_pose: Transform,
@@ -394,13 +408,14 @@ class _SerialKinematics:
                     best_err = total_err
                     best_q = q.copy()
 
-                if (pos_err <= pos_tol_m and rot_err <= rot_tol_rad
-                        and (validator is None or validator(q))):
-                    dist_to_seed = float(np.linalg.norm(q - q0))
-                    if dist_to_seed < best_valid_dist:
-                        best_valid_dist = dist_to_seed
-                        best_valid_q = q.copy()
-                    break
+                if pos_err <= pos_tol_m and rot_err <= rot_tol_rad:
+                    candidate = self.nearest_equivalent_q(q, q0)
+                    if validator is None or validator(candidate):
+                        dist_to_seed = float(np.linalg.norm(candidate - q0))
+                        if dist_to_seed < best_valid_dist:
+                            best_valid_dist = dist_to_seed
+                            best_valid_q = candidate
+                        break
 
                 rows = J.shape[0]
                 A = J @ J.T + (lam * lam) * np.eye(rows, dtype=np.float64)
@@ -419,7 +434,7 @@ class _SerialKinematics:
 
         if best_valid_q is not None:
             return best_valid_q, True, 0.0
-        return best_q, False, best_err
+        return self.nearest_equivalent_q(best_q, q0), False, best_err
 
 
 class MotionPlanner:
@@ -443,6 +458,10 @@ class MotionPlanner:
     @property
     def dof(self) -> int:
         return self._kin.dof
+
+    def nearest_equivalent_q(self, q: np.ndarray, q_ref: np.ndarray) -> np.ndarray:
+        """Normalize an IK result relative to the measured arm before transit."""
+        return self._kin.nearest_equivalent_q(q, q_ref)
 
     def forward_kinematics(self, q: np.ndarray) -> Transform:
         """Compute TCP pose in world frame."""
@@ -514,7 +533,8 @@ class MotionPlanner:
         return np.minimum(self_c, env_c)
 
     def _check_clearances(
-        self, qs: np.ndarray, esdf: OccupancyESDF | None, radius: float, min_clearance_m: float
+        self, qs: np.ndarray, esdf: OccupancyESDF | None, radius: float, min_clearance_m: float,
+        *, allow_escape: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return (valid_mask, signed_clearance).
 
@@ -527,7 +547,14 @@ class MotionPlanner:
             return self_c >= min_clearance_m, self_c
         combined = np.minimum(self_c, env_c)
         self_floor = min(0.0, float(min_clearance_m))
-        valid = (self_c >= self_floor) & (env_c >= min_clearance_m)
+        external_ok = env_c >= min_clearance_m
+        if allow_escape and len(qs) > 1 and -0.025 < env_c[0] < 0.0:
+            # Only an ordered path from the measured start may leave shallow
+            # scene overlap. Every sub-margin sample must improve on its
+            # predecessor, so re-entry is impossible. Keep the endpoint strict.
+            external_ok[0] = True
+            external_ok[1:-1] |= env_c[1:-1] > env_c[:-2]
+        valid = (self_c >= self_floor) & external_ok
         return valid, combined
 
     def solve_ik(
@@ -579,11 +606,14 @@ class MotionPlanner:
         min_clearance_m: float,
         attached_radius_m: float,
         check_step: float,
+        allow_escape: bool = False,
     ) -> tuple[bool, float]:
         length = float(np.linalg.norm(q_b - q_a))
         n = max(1, math.ceil(length / check_step))
         qs = np.linspace(q_a, q_b, n + 1)
-        ok_arr, c_arr = self._check_clearances(qs, esdf, attached_radius_m, min_clearance_m)
+        ok_arr, c_arr = self._check_clearances(
+            qs, esdf, attached_radius_m, min_clearance_m, allow_escape=allow_escape
+        )
         return bool(np.all(ok_arr)), float(c_arr.min())
 
     def _path_clearance(
@@ -594,6 +624,7 @@ class MotionPlanner:
         min_clearance_m: float,
         attached_radius_m: float,
         check_step: float,
+        allow_escape: bool = False,
     ) -> tuple[bool, float]:
         delta = np.diff(waypoints, axis=0)
         steps = np.maximum(1, np.ceil(np.linalg.norm(delta, axis=1) / check_step).astype(int))
@@ -602,7 +633,9 @@ class MotionPlanner:
         fractions = (np.arange(len(segments)) - starts[segments]) / steps[segments]
         samples = waypoints[segments] + delta[segments] * fractions[:, None]
         qs = np.vstack([samples, waypoints[-1]])
-        ok_arr, c_arr = self._check_clearances(qs, esdf, attached_radius_m, min_clearance_m)
+        ok_arr, c_arr = self._check_clearances(
+            qs, esdf, attached_radius_m, min_clearance_m, allow_escape=allow_escape
+        )
         return bool(np.all(ok_arr)), float(c_arr.min())
 
     def _shortcut_path(
@@ -613,7 +646,8 @@ class MotionPlanner:
         min_clearance_m: float,
         attached_radius_m: float,
         check_step: float,
-        rng: np.random.Generator,
+        rng: np.random.Generator | None = None,
+        allow_escape: bool = False,
     ) -> list[np.ndarray]:
         if len(path) <= 2:
             return path
@@ -622,7 +656,8 @@ class MotionPlanner:
         i = 0
         while i < len(path) - 1:
             nxt = i + 1
-            for j in range(len(path) - 1, i + 1, -1):
+            j = len(path) - 1
+            while j > i + 1:
                 ok, _ = self._edge_clearance(
                     path[i],
                     path[j],
@@ -630,12 +665,19 @@ class MotionPlanner:
                     min_clearance_m=min_clearance_m,
                     attached_radius_m=attached_radius_m,
                     check_step=check_step,
+                    allow_escape=allow_escape and i == 0,
                 )
                 if ok:
                     nxt = j
                     break
+                # The final path is dense. Halve a blocked span instead of
+                # rechecking nearly identical chords through the same obstacle.
+                j = j - 1 if rng is not None else (i + j) // 2
             pruned.append(path[nxt])
             i = nxt
+
+        if rng is None:
+            return pruned
 
         # Randomized segment-interior shortcutting.
         attempts = min(40, max(12, 4 * len(pruned)))
@@ -684,7 +726,7 @@ class MotionPlanner:
         *,
         max_step_rad: float,
         min_points: int = 2,
-        max_points: int = 80,
+        max_points: int | None = None,
     ) -> np.ndarray:
         pts = np.asarray(waypoints, dtype=np.float64).reshape(-1, self.dof)
         if len(pts) == 1:
@@ -702,6 +744,15 @@ class MotionPlanner:
         total = float(np.sum(seg_metric))
         if total < 1e-9:
             return np.vstack([pts[0], pts[-1]])
+
+        if max_points is None:
+            # Preserve each checked bend exactly. Only the intermediate
+            # optimization grid has a size cap, never the output step bound.
+            steps = np.ceil(seg_metric / max_step_rad).astype(int)
+            return np.vstack([
+                *(np.linspace(a, b, n, endpoint=False) for a, b, n in zip(pts, pts[1:], steps)),
+                pts[-1],
+            ])
 
         n_pts = math.ceil(total / max(max_step_rad, 0.02)) + 1
         n_pts = max(min_points, min(max_points, n_pts))
@@ -726,6 +777,7 @@ class MotionPlanner:
         min_clearance_m: float,
         attached_radius_m: float,
         check_step: float,
+        allow_escape: bool = False,
         iters: int = 18,
     ) -> np.ndarray:
         """Functional gradient descent balancing smoothness and ESDF obstacle repulsion."""
@@ -794,6 +846,7 @@ class MotionPlanner:
                 min_clearance_m=min_clearance_m,
                 attached_radius_m=attached_radius_m,
                 check_step=check_step,
+                allow_escape=allow_escape,
             )
             if ok:
                 q_cur = q_cand
@@ -822,7 +875,9 @@ class MotionPlanner:
         active_esdf = self.esdf if esdf is None else esdf
         qs = np.asarray(q_start, dtype=np.float64).reshape(self.dof)
         qg = np.asarray(q_goal, dtype=np.float64).reshape(self.dof)
-        check_step = 0.02
+        # Use the final audit resolution during search too. A coarser RRT
+        # can stop on the first apparent connection across a thin obstacle.
+        check_step = 0.01
         method = "rrt_connect+chomp_lite" if smooth else "rrt_connect"
 
         if not math.isfinite(step_rad) or step_rad <= 0.0:
@@ -837,8 +892,10 @@ class MotionPlanner:
                 iterations=0,
             )
 
+        min_clearance_m = max(float(min_clearance_m), 0.0)
         ok_ends, c_ends = self._check_clearances(
-            np.vstack([qs, qg]), active_esdf, attached_radius_m, min_clearance_m
+            np.vstack([qs, qg]), active_esdf, attached_radius_m, min_clearance_m,
+            allow_escape=True,
         )
         c_start, c_goal = float(c_ends[0]), float(c_ends[1])
         if not bool(np.all(ok_ends)):
@@ -852,18 +909,20 @@ class MotionPlanner:
             )
 
         # Stage 1: Fast direct linear path check.
-        direct_ok, direct_clear = self._edge_clearance(
-            qs,
-            qg,
+        escaping = c_start < 0.0
+        output_step = min(step_rad, max(0.06, float(step_rad) * 0.5))
+        traj = self._resample_polyline(
+            [qs, qg], max_step_rad=output_step
+        )
+        direct_ok, direct_clear = self._path_clearance(
+            traj,
             esdf=active_esdf,
             min_clearance_m=min_clearance_m,
             attached_radius_m=attached_radius_m,
-            check_step=0.01,
+            check_step=check_step,
+            allow_escape=escaping,
         )
         if direct_ok:
-            traj = self._resample_polyline(
-                [qs, qg], max_step_rad=max(0.06, float(step_rad) * 0.5)
-            )
             return PlannedTrajectory(
                 waypoints=traj,
                 min_clearance_m=min(c_start, direct_clear),
@@ -888,6 +947,7 @@ class MotionPlanner:
         parents_b = np.full(cap_nodes, -1, dtype=np.int64)
         nodes_a[0] = qs
         nodes_b[0] = qg
+        start_tree = nodes_a
         count_a = 1
         count_b = 1
         swapped = False
@@ -921,11 +981,15 @@ class MotionPlanner:
                 return count, near, False
             # Evaluate all substeps together. Every inserted node is also sampled.
             substeps = max(1, math.ceil((length / n) / check_step))
-            fractions = np.arange(1, k * substeps + 1) / (n * substeps)
+            leaving_start = escaping and nodes is start_tree and near == 0
+            fractions = np.arange(0 if leaving_start else 1, k * substeps + 1) / (n * substeps)
             samples = origin + fractions[:, None] * delta
             valid_arr, _ = self._check_clearances(
-                samples, active_esdf, attached_radius_m, min_clearance_m
+                samples, active_esdf, attached_radius_m, min_clearance_m,
+                allow_escape=leaving_start,
             )
+            if leaving_start:
+                samples, valid_arr = samples[1:], valid_arr[1:]
             blocked = np.flatnonzero(~valid_arr)
             if len(blocked):
                 k = int(blocked[0]) // substeps
@@ -999,6 +1063,7 @@ class MotionPlanner:
                 attached_radius_m=attached_radius_m,
                 check_step=check_step,
                 rng=rng,
+                allow_escape=escaping,
             )
             dense = self._resample_polyline(
                 shortcut,
@@ -1012,33 +1077,39 @@ class MotionPlanner:
                 min_clearance_m=min_clearance_m,
                 attached_radius_m=attached_radius_m,
                 check_step=check_step,
+                allow_escape=escaping,
+            )
+            # Smoothing introduces a small bend at almost every sample. The
+            # controller has to issue at least one command per bend. Retain
+            # only bends needed to carry the payload around obstacles.
+            smoothed = self._shortcut_path(
+                list(smoothed), esdf=active_esdf, min_clearance_m=min_clearance_m,
+                attached_radius_m=attached_radius_m, check_step=check_step,
+                allow_escape=escaping,
             )
         else:
             smoothed = np.asarray(found_path, dtype=np.float64)
 
         # Stage 4: Final velocity-bounded resampling + clearance verification.
-        traj = self._resample_polyline(
-            smoothed,
-            max_step_rad=max(0.06, float(step_rad) * 0.5),
-            min_points=2,
-            max_points=80,
-        )
+        traj = self._resample_polyline(smoothed, max_step_rad=output_step)
         ok_final, final_clear = self._path_clearance(
             traj,
             esdf=active_esdf,
             min_clearance_m=min_clearance_m,
             attached_radius_m=attached_radius_m,
-            check_step=0.01,
+            check_step=check_step,
+            allow_escape=escaping,
         )
         if not ok_final:
             # Fallback to raw collision-verified RRT-Connect waypoints if resampling drifted.
-            traj = np.asarray(found_path, dtype=np.float64)
+            traj = self._resample_polyline(found_path, max_step_rad=output_step)
             ok_final, final_clear = self._path_clearance(
                 traj,
                 esdf=active_esdf,
                 min_clearance_m=min_clearance_m,
                 attached_radius_m=attached_radius_m,
-                check_step=0.01,
+                check_step=check_step,
+                allow_escape=escaping,
             )
 
         return PlannedTrajectory(

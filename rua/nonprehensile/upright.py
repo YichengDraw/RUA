@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 _UPRIGHT_COS = 0.93
 _FAST_LIMIT = 50
-_FAST_TARGET = 42
+_FAST_TARGET = 45
 _OBSERVATION_HOLD = 3
 
 
@@ -129,25 +129,26 @@ def _upright_path(
     lift_step = 0.0025 if compliant else (0.04 if fast else 0.008)
     for pose in _line(grasp, lifted, lift_step):
         yield pose, closed
-    # Seven pitch increments fit the default 0.25 rad joint step on a
-    # single-axis wrist. Six would each be split into two control ticks.
+    # Compensate wrist sag under load. Even with the extra three degrees,
+    # seven pitch increments fit the default 0.25 rad joint step.
+    pitch = math.radians(93 if fast else 90)
     n = 48 if compliant else (7 if fast else 20)
     for i in range(1, n + 1):
         # When a straight quarter turn runs into the wrist limit, turn
         # the lifted assembly about world Z without changing the end height.
         yaw = rodrigues(_UP, yaw_adjust * min(1.0, 2 * i / n))
         rotated = Transform(
-            lifted.p, yaw @ rodrigues(pitch_axis, math.pi * i / (2 * n)) @ grasp.R
+            lifted.p, yaw @ rodrigues(pitch_axis, pitch * i / n) @ grasp.R
         )
         yield rotated, closed
 
-    release = _at_z(rotated, table + 0.5 * length + (0.0 if fast else 0.001))
+    release = _at_z(rotated, table + 0.5 * length + (0.002 if fast else 0.001))
     descent = 24 if compliant else 5
     for i in range(1, descent):
         fraction = _smoothstep(i / descent)
         yield _at_z(rotated, high + fraction * (release.p[2] - high)), closed
     yield release, closed
-    # Hold the full quarter turn for two ticks to let the wrist settle.
+    # Let the wrist settle under load for two ticks before opening.
     for _ in range(2):
         yield release, closed
     if fast:
@@ -156,11 +157,12 @@ def _upright_path(
         yield release, opened
         # Give the pads one more tick to clear the peg before translating.
         yield release, opened
+        retreat = _at_z(release, release.p[2] + 0.08)
     else:
         for fraction in np.linspace(0.2, 1.0, 5):
             yield release, closed + fraction * (opened - closed)
-    # Back away along the now-horizontal fingers to avoid tipping the bar.
-    retreat = Transform(release.p - 0.08 * release.R[:, 2], release.R)
+        # Back away along the now-horizontal fingers.
+        retreat = Transform(release.p - 0.08 * release.R[:, 2], release.R)
     for pose in _line(release, retreat, 0.04 if fast else 0.028):
         yield pose, opened
 
@@ -268,7 +270,8 @@ class ExtrinsicUprightController(_Controller):
             bounds = np.percentile(projected, [0.5, 99.5], axis=0)
             # Outliers on the long edges can inflate a narrow grip by several
             # millimetres. Trim the two lateral tails and fit the top face.
-            width = np.ptp(np.percentile(projected[:, 1], [5, 95]))
+            bounds[:, 1] = np.percentile(projected[:, 1], [5, 95])
+            width = np.ptp(bounds[:, 1])
             height = float(np.percentile(obj.points[:, 2], 80)) - table
             if height <= 0 or height >= 0.65 * length or width >= 0.65 * length:
                 raise _Blocked("not_fallen_bar")
@@ -287,7 +290,20 @@ class ExtrinsicUprightController(_Controller):
             plan = _best_plan(
                 motion, center, u, length, table, opened, closed, pad_to_tcp
             )
-            motion.execute_plan(plan)
+            if motion.limit <= _FAST_LIMIT:
+                # Brake at the supported pose before unloading. Reserve the
+                # entire opening, withdrawal and final observation sequence.
+                release = next(i for i in range(1, len(plan)) if plan[i][1] > plan[i - 1][1])
+                motion.execute_plan(plan[:release])
+                spare = motion.limit - len(plan) - _OBSERVATION_HOLD
+                for _ in range(min(2, spare)):
+                    if (np.linalg.norm(motion.obs.dq[motion.arm]) < 0.12
+                            and np.max(np.abs(motion.q - plan[release - 1][0])) < 0.004):
+                        break
+                    motion.step(*plan[release - 1])
+                motion.execute_plan(plan[release:])
+            else:
+                motion.execute_plan(plan)
             end = motion.limit
             if end <= _FAST_LIMIT and motion.steps <= _FAST_TARGET:
                 end = min(end, _FAST_TARGET)
@@ -295,6 +311,15 @@ class ExtrinsicUprightController(_Controller):
                 motion.step(*plan[-1])
             scene, after = motion.locate(perceiver, object_selector)
             seen_length, tilt = _axis_geometry(_merge_segments(scene, after))
+            if seen_length < 0.65 * length and motion.limit <= _FAST_LIMIT:
+                # The retreating jaw can still hide one colour in the first
+                # frame. Recheck an incomplete view with the pads held clear.
+                remaining = min(2, motion.limit - motion.steps)
+                if remaining:
+                    for _ in range(remaining):
+                        motion.step(*plan[-1])
+                    scene, after = motion.locate(perceiver, object_selector)
+                    seen_length, tilt = _axis_geometry(_merge_segments(scene, after))
             final = 0.5 * seen_length * math.sin(tilt)
             if seen_length < 0.65 * length or math.cos(tilt) <= _UPRIGHT_COS:
                 raise _Blocked("upright_unconfirmed")

@@ -23,6 +23,12 @@ def exit_code(result):
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "studio":
+        from .studio import main as studio_main
+
+        return studio_main(raw_argv[1:])
+
     p = argparse.ArgumentParser(prog="rua", description=__doc__)
     p.add_argument(
         "instruction",

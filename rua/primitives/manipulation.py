@@ -89,6 +89,49 @@ def _vertical_pinch(grasp: GraspCandidate) -> bool:
     return grasp.strategy == "top_pinch" and offset[2] > 0 and np.linalg.norm(offset[:2]) < 0.002
 
 
+def _dark_rim(obj: PerceivedObject) -> bool:
+    r, g, b = obj.mean_rgb
+    return obj.color_name in {"gray", "black", "slate"} or (
+        r <= b and g <= 1.2 * b and np.mean(obj.mean_rgb) < 150
+    )
+
+
+def _match_socket_views(
+    scene: SceneSnapshot, previous: tuple[PerceivedObject, ...],
+) -> dict[str, PerceivedObject]:
+    """Keep complete tabletop rims for mating only. Cluster IDs are frame-local."""
+    views = {}
+    for obj in scene.objects:
+        name = f"{obj.label} {obj.object_id}".casefold()
+        if any(word in name for word in ("handle", "peg", "plug")):
+            continue
+        if not len(obj.points) or ("socket" not in name and not _dark_rim(obj)):
+            continue
+        matches = []
+        for old in previous:
+            if (np.linalg.norm(old.centroid[:2] - obj.centroid[:2]) > .040
+                    or abs(old.bbox_max[2] - obj.bbox_max[2]) > .008
+                    or np.linalg.norm(np.asarray(old.mean_rgb, dtype=float) - obj.mean_rgb) > 60):
+                continue
+            # A clipped observation stays within the old footprint and
+            # shares an outer edge in each direction, up to depth noise.
+            inset = np.stack((obj.bbox_min[:2] - old.bbox_min[:2],
+                              old.bbox_max[:2] - obj.bbox_max[:2]))
+            if np.min(inset) < -.010 or np.any(np.min(inset, axis=0) > .012):
+                continue
+            if (len(old.points) > 1.05 * len(obj.points)
+                    or np.prod(old.footprint_xy) > 1.05 * np.prod(obj.footprint_xy)):
+                matches.append(old)
+        if len(matches) == 1:
+            views[obj.object_id] = matches[0]
+        else:
+            short, long = sorted(obj.footprint_xy)
+            if (0 < short <= long <= .18 and long <= 1.5 * short
+                    and obj.height_m <= short and obj.bbox_min[2] <= scene.table_z_m + .025):
+                views[obj.object_id] = obj
+    return views
+
+
 def _default_grasp_from_object(
     obj: PerceivedObject,
     *,
@@ -197,6 +240,7 @@ class ManipulationRuntime:
         self.recovery = RecoveryStrategy() if recovery is None else recovery
         self.last_event: DisturbanceEvent | None = None
         self.history: list[dict[str, Any]] = []
+        self._socket_views: dict[str, PerceivedObject] = {}
         self._chain = None
         self._tcp_hand = None
         if self.ctx.morphology is not None:
@@ -207,6 +251,7 @@ class ManipulationRuntime:
 
     def record_event(self, event: DisturbanceEvent) -> None:
         self.last_event = event
+        self._socket_views.clear()
 
     def _gripper_index(self, hal: RobotHAL) -> int | None:
         return hal.capabilities.gripper_width_index
@@ -262,11 +307,21 @@ class ManipulationRuntime:
         mode: int,
         voxel_mm: float,
     ) -> SceneSnapshot | None:
+        previous = self.ctx.scene
+        views = self._socket_views
+        self._socket_views = {}
+        same_hal = self.ctx.hal is hal
         self.ctx.hal = hal
         self.ctx.record_q(obs.q)
         voxel_size = float(voxel_mm) * 1e-3
         fresh = _call_perceiver(self.ctx.perceiver, obs, self.ctx)
         if fresh is not None:
+            # Keep occupancy, grasp targets and handle geometry on the live frame.
+            if (not same_hal or previous is None or fresh.timestamp_ns <= previous.timestamp_ns
+                    or abs(fresh.table_z_m - previous.table_z_m) > .006
+                    or self.ctx.active_grasp is not None):
+                views = {}
+            self._socket_views = _match_socket_views(fresh, tuple(views.values()))
             self.ctx.scene = fresh
             if mode in (0, 1):
                 self.ctx.esdf = ESDFBuilder.build(
@@ -281,7 +336,7 @@ class ManipulationRuntime:
                     timestamp_ns=obs.timestamp_ns,
                 )
                 if ev is not None:
-                    self.last_event = ev
+                    self.record_event(ev)
         else:
             pts = _extract_depth_points(obs)
             if len(pts) > 0:
@@ -318,6 +373,7 @@ class ManipulationRuntime:
                 self.ctx.metadata["actuator_map"] = amap
                 result["actuators"] = "calibrated"
         if target_mode in (0, 2):
+            self._socket_views.clear()
             calib = _call_camera_calibrator(self.ctx.camera_calibrator, obs, self.ctx)
             if calib is not None:
                 self.ctx.metadata["camera_calibration"] = calib
@@ -336,6 +392,8 @@ class ManipulationRuntime:
         safe: bool,
     ) -> list[np.ndarray]:
         self.ctx.hal = hal
+        if not safe:
+            self._socket_views.clear()
         q_now = np.asarray(obs.q, dtype=np.float64).copy()
         arm_dof = self._arm_dof(hal)
         grip_idx = self._gripper_index(hal)
@@ -480,6 +538,8 @@ class ManipulationRuntime:
         step_rad = max(0.06, 0.28 * float(speed))
 
         obj = self._resolve_object(object_id)
+        if obj is not None:
+            self._socket_views.pop(obj.object_id, None)
         if self.ctx.morphology is not None:
             from rua.grasp.grasp_synth import GraspSynthesizer, extract_env_points
 
@@ -556,8 +616,10 @@ class ManipulationRuntime:
                 centered = any(candidate is g for g in fallback)
                 for grasp in self._jaw_orientations(candidate, q_arm):
                     clearance = contact_margin if confined or centered else None
+                    transit_clearance = None
                     rise = lift_m
                     if confined and (_vertical_pinch(grasp) or centered):
+                        transit_clearance = min(self.ctx.min_clearance_m, 0.004)
                         # Keep transit well above the tray lip and object top so
                         # the arm never bumps an open drawer shut during approach.
                         pre_z = max(
@@ -589,7 +651,9 @@ class ManipulationRuntime:
                     )
                     if up is None:
                         continue
-                    approach = self._transit(q_arm, q_pre, step_rad)
+                    approach = self._transit(
+                        q_arm, q_pre, step_rad, clearance_m=transit_clearance,
+                    )
                     if approach is None:
                         continue
                     # Squeeze is additional jaw travel beyond the synthesized
@@ -660,6 +724,7 @@ class ManipulationRuntime:
     ) -> dict[str, Any]:
         self.ctx.hal = hal
         self.ctx.target_place_id = target_id
+        self._socket_views.clear()
         mode_name = _PLACE_MODES[int(np.clip(mode_id, 0, len(_PLACE_MODES) - 1))]
         q_now = np.asarray(obs.q, dtype=np.float64).copy()
         arm_dof = self._arm_dof(hal)
@@ -760,6 +825,7 @@ class ManipulationRuntime:
         speed: float,
     ) -> RecoveryStrategy:
         self.ctx.hal = hal
+        self._socket_views.clear()
         kind = _RECOVERY_STRATEGIES.get(int(strategy_id), "drop")
         if kind == "auto" and self.last_event is not None:
             event = self.last_event
@@ -852,14 +918,10 @@ def _socket_object(
         raise LookupError("socket_not_found")
 
     def rank(o):
-        r, g, b = o.mean_rgb
-        dark = o.color_name in {"gray", "black", "slate"} or (
-            r <= b and g <= 1.2 * b and np.mean(o.mean_rgb) < 150
-        )
         supported = o.bbox_min[2] <= scene.table_z_m + 0.025
         height = float(o.bbox_max[2] - scene.table_z_m)
         compact = height <= 0.15 and float(max(o.footprint_xy)) <= 0.18
-        return dark, supported, compact, float(np.prod(o.footprint_xy))
+        return _dark_rim(o), supported, compact, float(np.prod(o.footprint_xy))
 
     return max(objects, key=rank)
 
@@ -941,6 +1003,7 @@ class _TickMotion:
             scene = _call_perceiver(self.ctx.perceiver, self.obs, self.ctx)
         if scene is None:
             raise RuntimeError("missing_scene")
+        self.runtime._socket_views.clear()
         self.ctx.scene = scene
         self.ctx.esdf = None
 
@@ -1046,6 +1109,11 @@ class _Articulate(_TickMotion):
                 and self.ctx.scene.timestamp_ns < self.obs.timestamp_ns):
             self.refresh()
         pose, width = _find_handle(controller, self.ctx.scene, handle_id, self.obs, self.tcp)
+        # The visual handle may be a subregion of an unnamed panel cluster.
+        for key, obj in tuple(self.runtime._socket_views.items()):
+            gap = pose.p - np.clip(pose.p, obj.bbox_min, obj.bbox_max)
+            if key == handle_id or np.linalg.norm(gap) <= width:
+                del self.runtime._socket_views[key]
         axes = self.ctx.metadata.setdefault("screw_axes", {})
         prior = axes.get(handle_id) if p["enable_screw_id"] else None
         if prior is not None and mode not in ("auto", prior.joint_type):
@@ -1078,7 +1146,7 @@ class _Articulate(_TickMotion):
         closed_stop = (
             sign < 0
             and trace.reason == "end_stop"
-            and trace.displacement_achieved >= 0.75 * abs(target_mm) / 1000.0
+            and trace.displacement_achieved >= controller.CLOSED_STOP_FRACTION * abs(target_mm) / 1000.0
         )
         if not trace.success and not closed_stop:
             raise RuntimeError(trace.reason)
@@ -1140,18 +1208,56 @@ class _Articulate(_TickMotion):
 
 
 class _Mate(_TickMotion):
+    # Spring jaws may briefly flex against the rim. Beyond capture the
+    # reference is the same shaft, even when the wrist continues to travel.
+    _TENDON_GRACE_TICKS = 3
+    _MAX_CAPTURE_DRIFT_M = .010
+
+    def _gap(self) -> float | None:
+        if self.obs.gripper_width_m is not None:
+            return float(self.obs.gripper_width_m[0])
+        jaw = self.ctx.hal.capabilities.gripper_width_index
+        return float(self.obs.q[jaw]) if jaw is not None else None
+
+    def _loaded_move(self, pose):
+        """Check each encoder packet, including holds inside a guarded step."""
+        from rua.mating.controller import JAW_SPREAD_LIMIT_M
+
+        for action in self.move(pose, self.width):
+            yield action
+            gap = self._gap()
+            if self.held_gap is None or gap is None:
+                continue
+            change = gap - self.held_gap
+            # Narrowing while still holding the shaft means the square peg rotated
+            # flat between the pads (stronger grip), NOT a drop; only collapse to
+            # empty pads (<= min_aperture + 4 mm) or excessive jaw spread is a slip.
+            if change < 0 and gap > self.hand.min_aperture_m + .004:
+                self.held_gap = gap
+                self.flex_ticks = 0
+                continue
+            loaded_tendon = self.tendon and self.ctx.phase in ("spiral", "seat")
+            spread_limit = .007 if loaded_tendon else (.006 if self.tendon else JAW_SPREAD_LIMIT_M)
+            flex_thresh = .0045 if loaded_tendon else JAW_SPREAD_LIMIT_M
+            self.flex_ticks = self.flex_ticks + 1 if change > flex_thresh else 0
+            grace = 10 if loaded_tendon else (4 if self.tendon else 0)
+            if (gap <= self.hand.min_aperture_m + .004
+                    or change > spread_limit or self.flex_ticks > grace):
+                self.result["gap_change_mm"] = 1000 * change
+                raise RuntimeError("slip")
+
     def advance(self, goal, *, guarded=False):
         """Compare the next encoder packet with the pending axial command."""
         before = self.tcp.p
         self.demand = float((goal - before) @ self.n)
         pose = Transform(goal, self.entry.R)
-        yield from self.move(pose, self.width)
+        yield from self._loaded_move(pose)
         if guarded:
             # A slow servo can lag its setpoint. Confirm a stall on later ticks.
             for _ in range(2):
                 if (self.tcp.p - before) @ self.n >= 0.5 * self.demand:
                     break
-                yield from self.move(pose, self.width)
+                yield from self._loaded_move(pose)
                 if np.linalg.norm(self.obs.dq[self.arm]) < 1e-6:
                     break
         actual = self.tcp.p
@@ -1165,6 +1271,27 @@ class _Mate(_TickMotion):
         return self.monitor.detect_hole_engagement(
             round(self.depth, 6), 0., float(np.linalg.norm(self.plane.T @ self.error)),
         )
+
+    def _check_visible_peg(self, peg, grasp):
+        """Check for axial slip at unchanged aperture using visible shaft returns."""
+        if not self.obs.cameras or peg.color_name == "unknown":
+            return
+        # A fresh view is evidence for this check only. Preserve the pickup
+        # geometry and the fixture and handle IDs used by the rest of the plan.
+        scene = _call_perceiver(self.ctx.perceiver, self.obs, self.ctx)
+        if scene is None:
+            return
+        tcp = self.tcp.p
+        radius = .5 * np.linalg.norm(peg.footprint_xy)
+        nearby = [o for o in scene.objects if o.color_name == peg.color_name
+                  and len(o.points) >= 12 and np.linalg.norm(o.centroid[:2] - tcp[:2]) < 2 * radius]
+        if len(nearby) != 1:
+            return
+        delta = nearby[0].points - tcp
+        above = np.percentile(delta @ -self.n, 90)
+        sideways = np.percentile(np.linalg.norm(delta @ self.plane, axis=1), 90)
+        if above > peg.bbox_max[2] - grasp.pose.p[2] + .012 or sideways > radius + .012:
+            raise RuntimeError("slip")
 
     def run(self, socket_id: str):
         from rua.mating import (
@@ -1183,12 +1310,40 @@ class _Mate(_TickMotion):
         if peg is None:
             raise RuntimeError("missing_peg_geometry")
         socket = _socket_object(self.ctx.scene, socket_id, peg.object_id, self.ctx.perceiver)
-        center, axis = estimate_socket_entry_from_cloud(socket.points)
+        rim = self.runtime._socket_views.pop(socket.object_id, socket)
+        center, axis = estimate_socket_entry_from_cloud(rim.points)
+        self.result.update(rim_points=len(rim.points), rim_reused=rim is not socket)
+        # A top pinch centres the shaft. A poorly supported rim normal can
+        # turn the vertical tip-to-pad distance into a spurious lateral shift.
+        lever = grasp.pose.p[2] - peg.bbox_min[2]
+        upright = grasp.pose.R[2, 2] < -.95 and peg.height_m > max(peg.footprint_xy)
+        if upright and axis[2] < -.85 and lever * np.linalg.norm(axis[:2]) > .006:
+            axis = np.array([0., 0., -1.])
         u, v, self.n = orthonormal_basis(axis)
         self.plane = np.column_stack((u, v))
         self.entry = _insertion_pose(center, self.n, grasp.pose, peg)
+        # Align the held square shaft's jaw closing axis (already clamped flat
+        # onto opposite peg faces, avoiding noisy OBB yaw on occluded drawer pegs)
+        # to the closest equivalent socket rim face before loading the rim.
+        fit = getattr(self.ctx.grasp_synthesizer, "_horizontal_obb_axes", None)
+        if (callable(fit) and self.n[2] < -.95 and upright
+                and min(len(peg.points), len(rim.points)) >= 8):
+            _, _, narrow, wide = fit(peg.points)
+            _, face, short, long = fit(rim.points)
+            if 0 < wide <= 1.3 * narrow and 0 < long <= 1.3 * short:
+                edge = np.array([grasp.pose.R[0, 1], grasp.pose.R[1, 1], 0.])
+                edge_n = float(np.linalg.norm(edge))
+                if edge_n > 0.5:
+                    edge /= edge_n
+                    yaw = math.atan2(np.cross(edge, face)[2], edge @ face)
+                    yaw = math.remainder(yaw, math.pi / 2)
+                    self.entry = Transform(self.entry.p, rodrigues(-self.n, yaw) @ self.entry.R)
         self.origin = self.entry.p
-        self.width = grasp.close_width_m
+        self.tendon = self.ctx.morphology.metadata.get("tendon_driven", False)
+        self.width = self.hand.min_aperture_m if self.tendon else grasp.close_width_m
+        self.result["close_width_m"] = self.width
+        self.held_gap = None
+        self.flex_ticks = 0
         target = 0.001 * p["depth_mm"]
         step = 0.006 * self.speed
         self.monitor = ContactMonitor(wedge_residual_m=min(0.001, step * 0.75))
@@ -1222,6 +1377,10 @@ class _Mate(_TickMotion):
             if np.linalg.norm(self.error) > 0.025:
                 raise RuntimeError("prealignment_stalled")
 
+        # Measure after the spring has loaded, independently of the setpoint.
+        self.held_gap = self._gap()
+        if self.held_gap is not None and self.held_gap <= self.hand.min_aperture_m + .002:
+            raise RuntimeError("slip")
         self.ctx.phase = "touchdown"
         offset = np.zeros(2)
         # A free advance must achieve at least 30% of the commanded travel
@@ -1250,7 +1409,12 @@ class _Mate(_TickMotion):
             self.ctx.phase = "spiral"
             preload = self.origin + min(0.004, target) * self.n
             hover = self.origin - 0.0015 * self.n
-            search = SpiralSearchPolicy(p["search_radius_mm"] * 0.001, p["pitch_mm"] * 0.001)
+            search_r = p["search_radius_mm"] * 0.001
+            if upright and self.result.get("rim_reused"):
+                # With an unoccluded rim centre, keep spiral probes inside the
+                # socket lip so the peg never walks off the outer edge.
+                search_r = min(search_r, 0.0085)
+            search = SpiralSearchPolicy(search_r, p["pitch_mm"] * 0.001)
             for idx, point in enumerate(search):
                 self.result["spiral_points"] += 1
                 offset = np.array(point)
@@ -1267,6 +1431,7 @@ class _Mate(_TickMotion):
                 raise RuntimeError("search_exhausted")
 
         self.ctx.phase = "seat"
+        captured = self.origin + self.plane @ offset
         # Include up to three 3 mm unloads in the axial travel budget.
         for _ in range(math.ceil((target + 0.009) / (0.30 * step)) + 8):
             if self.depth >= target - 0.001:
@@ -1303,7 +1468,17 @@ class _Mate(_TickMotion):
             self.ctx.phase = "seat"
         else:
             raise RuntimeError("seating_stalled")
+        # Unload the arm at the measured pose, still clamping the shaft.
+        # A clean direct insertion can reach depth without touching the rim.
+        yield from self.advance(self.tcp.p)
+        drift = np.linalg.norm(self.plane.T @ (self.tcp.p - captured))
+        if drift >= self._MAX_CAPTURE_DRIFT_M or not self.engaged() or self.depth < .7 * target:
+            raise RuntimeError("slip")
+        if not self.result["touchdown"]:
+            self._check_visible_peg(peg, grasp)
         self.result["depth_mm"] = 1000 * self.depth
+        if not p["release"] and self.tendon:
+            self.ctx.active_grasp = replace(grasp, close_width_m=self.width)
         if p["release"]:
             yield from self.release(self.n)
             home = self.ctx.morphology.home_q
@@ -1848,6 +2023,8 @@ def manipulation_registry(
             runtime.ctx.record_q(obs.q)
             symbols = context["symbols"]
             if self._path is None:
+                if self.motion_type not in (_Articulate, _Mate):
+                    runtime._socket_views.clear()
                 self._motion = self.motion_type(runtime, self._hal, self._params, obs)
                 self._path = self._motion.run(**symbols)
                 self._last = obs.q.astype(float, copy=True)
@@ -1896,7 +2073,7 @@ def manipulation_registry(
             {
                 "search_radius_mm": (0.0, 30.0, 15.0),
                 "depth_mm": (5.0, 80.0, 32.0),
-                "pitch_mm": (1.0, 6.0, 2.2),
+                "pitch_mm": (1.0, 6.0, 1.6),
                 "spiral": (0, 1, 1),
                 "compliance": (0, 1, 1),
                 "release": (0, 1, 1),

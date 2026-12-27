@@ -142,6 +142,10 @@ class _Unreachable(_Stop):
     """A probe may skip an infeasible direction without ending the pull."""
 
 
+class _NoApproach(_Stop):
+    """No grasp transit was found. The hand has not moved onto the bar."""
+
+
 class _Servo:
     """Per-execution encoder state, aperture mapping and bounded joint commands."""
 
@@ -166,6 +170,8 @@ class _Servo:
         self.open_width = hand.max_aperture_m
         self.esdf = controller._esdf
         self.arc = None
+        self.line = None
+        self.inward_slide = False
         self.free_steps = np.array([
             min(0.02, self.limit) if joint.joint_type == "prismatic" else self.limit
             for joint in morph.arm_joints
@@ -242,16 +248,21 @@ class _Servo:
             self._pose = self.fk(self.arm)
         return self._pose
 
-    def ik(self, pose: Transform, *, seed=None, free=False, max_rot: float | None = None) -> np.ndarray:
+    def ik(self, pose: Transform, *, seed=None, free=False, max_rot: float | None = None,
+           rot_weight: float | None = None, restarts: int = 0) -> np.ndarray:
         q, dp, dr, _ = self.chain.inverse_kinematics(
             pose, self.arm if seed is None else seed, tcp_local=self.hand.tcp_at(self.width),
-            pos_tol=.00005, rot_tol=.002, restarts=0, max_iters=45,
-            rot_weight=.30 if free else .09,
+            pos_tol=.00005, rot_tol=.002, restarts=restarts, max_iters=45,
+            rot_weight=(.30 if free else .09) if rot_weight is None else rot_weight,
         )
         rot_lim = (.06 if free else .14) if max_rot is None else max_rot
         if dp > .004 or dr > rot_lim:
             raise _Unreachable("unreachable_pose")
         return q
+
+    def push_ik(self, pose: Transform, *, seed=None) -> np.ndarray:
+        """Use the same position-first solve for stroke selection and execution."""
+        return self.ik(pose, seed=seed, rot_weight=.02, max_rot=.55)
 
     @property
     def capabilities(self) -> RobotCapabilities:
@@ -304,16 +315,16 @@ class _Servo:
                 break
             previous = actual
 
-    def move_open(self, q: np.ndarray, *, settle=False):
+    def move(self, q: np.ndarray, width: float, *, settle=False):
         start = self.arm.copy()
         count = max(1, int(np.ceil(np.max(abs(q - start) / self.free_steps))))
         for k in range(1, count + 1):
-            yield from self.tick(start + (q - start) * (k / count), self.open_width)
+            yield from self.tick(start + (q - start) * (k / count), width)
         if settle:
             for _ in range(max(4, round(.18 * self.obs.control_hz))):
                 if np.max(abs(q - self.arm)) < .0008:
                     break
-                yield from self.tick(q, self.open_width)
+                yield from self.tick(q, width)
 
     def _arc_cost(self, grasp, pose):
         """Prefer elbow branches that can also turn or translate through the stroke."""
@@ -331,15 +342,15 @@ class _Servo:
                 if hasattr(self.planner, "state_clearance") and self.planner.state_clearance(seed) < 0:
                     cost += 1.
             return cost
-        line = getattr(self, "line", None)
-        if line is not None:
-            axis, travel = line
+        if self.line is not None:
+            axis, travel = self.line
+            solve = self.push_ik if self.inward_slide else self.ik
             for dist in np.linspace(travel / 4, travel, 4):
                 target = Transform(pose.p + dist * axis, pose.R)
                 try:
-                    seed = self.ik(target, seed=seed)
+                    seed = solve(target, seed=seed)
                 except _Unreachable:
-                    return cost + 6.
+                    return np.inf if self.inward_slide else cost + 6.
                 if hasattr(self.planner, "state_clearance") and self.planner.state_clearance(seed) < 0:
                     cost += 1.
         return cost
@@ -386,6 +397,8 @@ class _Servo:
                     jump = np.linalg.norm(start - self.arm) + np.linalg.norm(grasp - start)
                     cost = jump - 50 * min(margin, .012)
                     cost += self._arc_cost(grasp, Transform(pose.p, rotation))
+                    if not np.isfinite(cost):
+                        continue
                     if clearance and self.esdf is not None:
                         via = np.linspace(self.arm, start, 10)[1:-1]
                         if any(clearance(v, esdf=self.esdf) < 0 for v in via):
@@ -416,14 +429,18 @@ class _Servo:
             return path, q, rotation
         return None
 
-    def grasp(self, pose: Transform, close: float, standoff: float, *, alternate=None):
+    def _transit(self, approach, width):
+        path, q, _ = approach
+        for waypoint in path:
+            yield from self.move(waypoint, width)
+        yield from self.move(q, width, settle=True)
+
+    def grasp(self, pose: Transform, close: float, standoff: float, *, alternates=()):
         self.holding_gap = self.loaded_pad = 0.
         self.narrow_ticks = 0
         yield from self.grip(self.open_width)
         reachable = False
-        for candidate in (pose, alternate):
-            if candidate is None:
-                continue
+        for candidate in (pose, *alternates):
             solutions = self._approaches(candidate, standoff)
             reachable |= bool(solutions)
             approach = self._approach_path(solutions)
@@ -431,25 +448,89 @@ class _Servo:
                 pose = candidate
                 break
         else:
-            raise _Stop("approach_blocked" if reachable else "unreachable_pose")
+            raise _NoApproach("approach_blocked" if reachable else "unreachable_pose")
 
-        path, q, rotation = approach
-        for waypoint in path:
-            yield from self.move_open(waypoint)
-        yield from self.move_open(q, settle=True)
+        yield from self._transit(approach, self.open_width)
+        rotation = approach[2]
         for distance in np.linspace(standoff, 0., round(standoff / .010) + 1)[1:]:
             goal = Transform(pose.p - distance * rotation[:, 2], rotation)
-            yield from self.move_open(self.ik(goal), settle=distance == 0)
+            yield from self.move(self.ik(goal), self.open_width, settle=distance == 0)
         if np.linalg.norm(self.pose.p - pose.p) > .012:
             raise _Stop("approach_stalled")
         yield from self.grip(close)
         if self.narrow_ticks == 1:
             yield from self.tick(self.arm, close)
         self.holding_gap = self.width
+        return pose
+
+    def front_push(self, handle, width, rotations, *, recontact=False):
+        """Bring the closed fingertips to the bar before measuring slide travel."""
+        closed = self.hand.min_aperture_m
+        axis, _ = self.line
+        pre = handle.p - .040 * axis
+        # Approximate the front face from the measured bar cross-section.
+        face = handle.p - min(.040, .5 * width) * axis
+        local = recontact and np.linalg.norm(self.pose.p - handle.p) < .030
+        if local:
+            # Withdraw along the just-traversed slide before closing the pads.
+            # A new transit here can be blocked by the bar's old sensed position.
+            yield from self.grip(self.open_width)
+            for point in np.linspace(self.pose.p, pre, 6)[1:]:
+                q = self.push_ik(Transform(point, self.pose.R))
+                yield from self.move(q, self.open_width)
+        yield from self.grip(closed)
+        if local:
+            rotations = [self.pose.R, *rotations]
+        reachable = False
+        fallback_q = None
+        for rotation in rotations:
+            try:
+                q = self.ik(Transform(pre, rotation), restarts=4, rot_weight=.05, max_rot=.55)
+                contact = Transform(face, self.fk(q).R)
+                touch = self.push_ik(contact, seed=q)
+            except _Unreachable:
+                continue
+            if not np.isfinite(self._arc_cost(touch, contact)):
+                continue
+            reachable = True
+            if fallback_q is None:
+                fallback_q = (q, contact.R)
+            if local and np.max(abs(q - self.arm)) <= .01:
+                # Already at the standoff on this wrist branch.
+                approach = ([], q, contact.R)
+            else:
+                approach = self._approach_path([(0., q, contact.R)])
+            if approach is not None:
+                break
+        else:
+            if fallback_q is not None:
+                # High hover clearance transit above the open drawer before descending to pre.
+                q, rot = fallback_q
+                hover_p = pre + np.array([0., 0., .14])
+                try:
+                    q_hover = self.ik(Transform(hover_p, rot), seed=q, restarts=2, rot_weight=.05, max_rot=.55)
+                    via = self._approach_path([(0., q_hover, rot)])
+                    if via is not None:
+                        approach = ([*via[0], q_hover], q, rot)
+                    else:
+                        approach = ([q_hover], q, rot)
+                except _Unreachable:
+                    raise _NoApproach("approach_blocked")
+            else:
+                raise _NoApproach("approach_blocked" if reachable else "unreachable_pose")
+
+        yield from self._transit(approach, closed)
+        for point in np.linspace(pre, face, 5)[1:]:
+            goal = Transform(point, self.pose.R)
+            yield from self.move(self.push_ik(goal), closed)
+        if np.linalg.norm(self.pose.p - face) > .012:
+            raise _Stop("approach_stalled")
 
 
 class ArticulationController:
     """Follow a measured handle trajectory using a robot's own FK, IK and HAL."""
+
+    CLOSED_STOP_FRACTION = .75
 
     def __init__(
         self,
@@ -728,24 +809,39 @@ class ArticulationController:
         if fixture is not None and abs(direction @ fixture[2]) > .95:
             # A top grasp pulls along the jaw closure axis, not up the knob.
             direction = np.copysign(1., direction @ fixture[2]) * handle_pose.R[:, 1]
-        grasp_pose, alternate = handle_pose, None
         inward = direction @ handle_pose.R[:, 2] > .9
+        servo.inward_slide = (inward and fixture is None and mode != "revolute"
+                              and (prior is None or prior.joint_type == "prismatic"))
+        grasps = (handle_pose,)
         # A coupled spring jaw can slide along the bar under a pull. If space
         # behind it was observed, put the inner pad in the gap to bear the load.
         hand = servo.hand
         coupled = len(hand.open_ctrl) == 1 and len(hand.hand_joint_indices) > 1
-        if coupled and self._panel is not None and self._panel[0] is handle_pose:
-            _, depth, up = self._panel
+        panel = self._panel if self._panel is not None and self._panel[0] is handle_pose else None
+        if servo.inward_slide:
+            up = panel[2] if panel else self.morphology.base_pose.R[:, 2]
+            if abs(handle_pose.R[:, 0] @ up) < .3:
+                # A horizontal bar can take the push on the front of the pads.
+                grasps = tuple(self._bar_grasp(handle_pose, up, None, tilt, .05)
+                               for tilt in (35, 45, 55, 25))
+                if not coupled and panel is None:
+                    # Keep a straight, centred pinch first on an isolated bar.
+                    grasps = (handle_pose, *grasps)
+                else:
+                    servo.open_width = min(hand.max_aperture_m, handle_width_m + .022)
+                    if panel and panel[1] > handle_width_m + hand.pad_width_m:
+                        servo.open_width = min(servo.open_width, panel[1])
+        elif coupled and panel:
+            _, depth, up = panel
             if depth > handle_width_m + hand.pad_width_m:
                 pivot = fixture[1] if fixture else None
-                # A side entry hooks a hinged bar. Prefer 42 deg (reaches the full
-                # closed stroke) and fall back to a steeper shallow grip when close.
+                # A side entry hooks a hinged bar.
                 tilt = 65 if fixture else 42
                 insertion = .20 if inward else .25
-                grasp_pose = self._bar_grasp(handle_pose, up, pivot, tilt, insertion)
-                alternate = self._bar_grasp(
-                    handle_pose, up, pivot, 42 if fixture else (56 if inward else 62),
-                    .06 if inward else insertion,
+                grasps = (
+                    self._bar_grasp(handle_pose, up, pivot, tilt, insertion),
+                    self._bar_grasp(handle_pose, up, pivot, 42 if fixture else (56 if inward else 62),
+                                    .06 if inward else insertion),
                 )
                 servo.open_width = min(hand.max_aperture_m, depth, handle_width_m + .022)
         if fixture is not None:
@@ -761,7 +857,10 @@ class ArticulationController:
             if enable_screw_id and mode != "prismatic" and tangent @ direction > .85:
                 direction = tangent
         elif prior is not None and prior.joint_type == "prismatic":
+            # The DSL has already oriented the cached axis toward closing.
             servo.line = (normalize(prior.axis), target_displacement)
+        elif servo.inward_slide:
+            servo.line = (direction, target_displacement)
         if coupled and squeeze_m:
             close = max(hand.min_aperture_m, close - 1.5 * squeeze_m)
         if squeeze_m and servo.indices:
@@ -782,6 +881,8 @@ class ArticulationController:
                     raise _Stop("slip")
                 regrasps += 1
                 if regrasp_fn is None:
+                    if servo.inward_slide:
+                        servo.line = (servo.line[0], target - progress)
                     yield from servo.grasp(last_valid, close, 0.06)
                 else:
                     if regrasp_fn(servo, last_valid) is False:
@@ -791,9 +892,15 @@ class ArticulationController:
                 tangent = direction if estimate is None else identifier.tangent_at(estimate, servo.pose)
                 servo.loaded_pad = -np.sign(tangent @ servo.pose.R[:, 1])
 
-        try:
+        def grasp_and_identify():
+            nonlocal direction, estimate, joint, progress, target
+            grasp_pose = grasps[0]
             if approach_and_grasp:
-                yield from servo.grasp(grasp_pose, close, .060 if inward else .080, alternate=alternate)
+                selected = yield from servo.grasp(
+                    grasp_pose, close, .060 if inward else .080, alternates=grasps[1:],
+                )
+                if servo.inward_slide:
+                    grasp_pose = selected
             yield from recover(grasp_pose)
             start = servo.pose
             samples = [start]
@@ -834,7 +941,14 @@ class ArticulationController:
                         for pose in reversed(samples[:-1]):
                             yield from servo.tick(servo.ik(pose), close)
                         progress, samples = 0., [start]
-            begin("pull")
+            return start, samples
+
+        def track(start, samples, *, front_push=False):
+            nonlocal estimate, joint, progress, target
+            # Probe travel is measured from the original grasp. A change to
+            # fingertip contact starts a new segment after the free approach.
+            completed = progress if front_push else 0.
+            begin("push" if front_push else "pull")
             commanded = servo.pose
             stalled = 0
             travel_m = 0.0
@@ -848,7 +962,7 @@ class ArticulationController:
                     tangent = direction
                     blind_setpoint_m += feed
                     if mode != "revolute":
-                        blind_setpoint_m = min(blind_setpoint_m, target + 0.0001)
+                        blind_setpoint_m = min(blind_setpoint_m, target - completed + 0.0001)
                     goal = Transform(start.p + blind_setpoint_m * direction, start.R)
                 else:
                     tangent = identifier.tangent_at(estimate, contact)
@@ -882,9 +996,17 @@ class ArticulationController:
                             rotation = rodrigues(estimate.axis, extra) @ rotation
                         goal = Transform(goal.p - correction, rotation)
 
-                max_rot = 0.28 if (inward and (estimate is None or estimate.joint_type == "prismatic")) else None
-                q_cmd = yield from servo.tick(servo.ik(goal, max_rot=max_rot), close)
-                if servo.slipped:
+                if servo.inward_slide and joint == "prismatic":
+                    # Follow encoder pitch about the bar without steering the slide.
+                    bar = goal.R[:, 0]
+                    pitch = rot_to_rotvec(current.R @ goal.R.T) @ bar
+                    goal = Transform(goal.p, rodrigues(bar, .5 * pitch) @ goal.R)
+                    q = servo.push_ik(goal)
+                else:
+                    max_rot = .28 if inward and (estimate is None or estimate.joint_type == "prismatic") else None
+                    q = servo.ik(goal, max_rot=max_rot)
+                q_cmd = yield from servo.tick(q, close)
+                if not front_push and servo.slipped:
                     yield from recover(samples[-1])
                     commanded = servo.pose
                     stalled = 0
@@ -899,7 +1021,7 @@ class ArticulationController:
                     # A single transverse impulse is a compliance error, not a
                     # new opening axis. Keep a verified visual pivot fixed too.
                     transverse = np.linalg.norm(delta - advance * tangent)
-                    if (prior is None and (fixture is None or estimate.joint_type == "prismatic")
+                    if (not front_push and prior is None and (fixture is None or estimate.joint_type == "prismatic")
                             and (len(samples) - 1) % 3 == 0 and travel_m >= .025
                             and transverse < .0015):
                         updated = identifier.fit(samples, probe_direction=direction)
@@ -918,11 +1040,11 @@ class ArticulationController:
                         progress = angle + 2 * np.pi * round((progress - angle) / (2 * np.pi))
                     elif mode != "revolute":
                         joint, target = "prismatic", target_displacement
-                        progress = identifier.measured_displacement(estimate, start, measured)
+                        progress = completed + identifier.measured_displacement(estimate, start, measured)
                 elif mode == "revolute":
                     progress = float(np.linalg.norm(rot_to_rotvec(measured.R @ start.R.T)))
                 else:
-                    progress = float(direction @ (measured.p - start.p))
+                    progress = completed + float(direction @ (measured.p - start.p))
 
                 if advance < min(.0003, .2 * feed):
                     stalled += 1
@@ -932,6 +1054,38 @@ class ArticulationController:
                 if stalled >= 6 and progress < target:
                     loaded = servo.residual > moving_residual + 0.0005
                     raise _Stop("end_stop" if loaded else "stalled")
+
+        try:
+            try:
+                start, samples = yield from grasp_and_identify()
+                yield from track(start, samples)
+            except _Stop as exc:
+                # One compact push is possible even if the open-jaw regrasp
+                # failed halfway through the stroke. Keep the same tick budget.
+                # Preserve a loaded near-closed stop accepted by articulate().
+                failure = str(exc)
+                partial = progress > 0. and (
+                    failure == "stalled"
+                    or (failure == "end_stop" and progress < self.CLOSED_STOP_FRACTION * target)
+                )
+                can_push = (servo.inward_slide and joint == "prismatic")
+                if not can_push or not (partial or isinstance(exc, (_NoApproach, _Unreachable))
+                                        or failure in {"approach_stalled", "slip"}):
+                    raise
+                begin("front_contact")
+                if estimate is None:
+                    estimate = prior
+                axis = estimate.axis if estimate is not None else servo.line[0]
+                servo.line = (axis, target - progress)
+                handle = Transform(handle_pose.p + progress * axis, handle_pose.R)
+                rotations = [handle_pose.R, *(g.R for g in grasps if g is not handle_pose)]
+                rotations += [r @ np.diag([-1., -1., 1.]) for r in rotations]
+                yield from servo.front_push(handle, handle_width_m, rotations, recontact=progress > 0.)
+                close = hand.min_aperture_m
+                start = servo.pose
+                if enable_screw_id and estimate is None:
+                    estimate = identifier.fit([start], probe_direction=axis)
+                yield from track(start, [start], front_push=True)
             reason = "target_reached"
         except _Stop as exc:
             reason = str(exc)

@@ -1,8 +1,65 @@
-# RUA v0.3.0 · Benchmark protocol and results
+# RUA v1.0.0 · Benchmark protocol and results
 
-[Overview](../README.md) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [G5](#g5-articulated-manipulation) · [G6](#g6-tight-clearance-mating) · [G7](#g7-non-prehensile-manipulation) · [G8](#g8-chained-4-stage-workshop-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
+[Overview](../README.md) · [`v1.0.0` Holdout (`G1–G11`)](#v100-sealed-holdout-g1g11-seeds-300304) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [G5](#g5-articulated-manipulation) · [G6](#g6-tight-clearance-mating) · [G7](#g7-non-prehensile-manipulation) · [G8](#g8-chained-4-stage-workshop-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
 
-These sealed holdout runs measure eight manipulation gauntlets in live simulation: G1–G4 validate zero-calibration grasp/place, 3D ESDF clutter planning, live 500 Hz recovery, and compiler self-healing agents; G5–G8 (`v0.3.0`) extend zero-privilege validation to unknown 1-DoF articulated mechanisms, tight-clearance compliant mating, non-prehensile pushing/uprighting/tool use, and 4-stage cross-mode LLM agent composition.
+These sealed holdout runs measure **eleven manipulation gauntlets (`G1–G11`)** in live simulation. Below, the **`v1.0.0` Fresh Sealed Holdout (`seeds 300–304` / `300–302`)** covers all 11 gauntlets—including dual-arm bimanual coordination (**G9**), closed-loop multi-turn agentic replanning (**G10**), open-vocabulary VFM grounding (**G11**), and upgraded single-arm mastery (**G1–G8**)—followed by the preserved `v0.2.0–v0.3.0` historical holdout archive (`seeds 100–119` / `200–209`) and the complete canonical SHA-256 receipt ledger.
+
+## `v1.0.0` Sealed Holdout (`G1–G11`, seeds `300–304`)
+
+All `v1.0.0` runs evaluate the frozen `v1.0.0` engine on a **brand-new untouched holdout split (`seeds 300–304` or `300–302`)** that was never inspected during development or showcase rendering. Every JSON receipt is verified by `benchmarks.auditor.verify_receipt` (`100%` SHA-256 match) and bundled into the offline `rua_v10_studio.html` report attached to Release `v1.0.0`.
+
+### G9 Dual-Arm Bimanual Coordination (`v1.0.0`, 60 episodes)
+
+[Runner](../benchmarks/gauntlet9_bimanual.py) · 500 Hz MuJoCo `DualArmMuJoCoHAL` · RealSense D435 noise · `Dual-Panda` & `Dual-XArm7` · `seeds 300–304` · **0 execution errors, 0 inter-arm collisions**.
+
+| Robot | Task | Dual-Arm (`v1.0.0`) | Single-Arm Baseline | Key Physical Diagnostics |
+| --- | --- | ---: | ---: | --- |
+| Dual-Panda | `bimanual_handoff` | **4/5 (80%)** | 0/5 (0%) | Landing XY `20.9 mm`, min arm clearance `88.9 mm`, `0.0 mm` unsupported fall |
+| Dual-XArm7 | `bimanual_handoff` | **5/5 (100%)** | 0/5 (0%) | Landing XY `17.5 mm`, min arm clearance `12.5 mm` |
+| Dual-Panda | `bimanual_dual_carry` | **4/5 (80%)** | 0/5 (0%) | Final tilt **`0.0°`** vs `12.6°` single-carry, min clearance `188.1 mm` |
+| Dual-XArm7 | `bimanual_dual_carry` | **1/5 (20%)** | 0/5 (0%) | Final tilt `5.3°` vs `21.1°` single-carry, min clearance `212.7 mm` |
+| Dual-Panda | `bimanual_stabilize_insert` | 0/5 (0%) | 0/5 (0%) | Socket drift `10.8 -> 7.6 mm` (`-3.2 mm`), mean depth `21.3 -> 33.8 mm`, tilt `8.4° -> 1.0°` |
+| Dual-XArm7 | `bimanual_stabilize_insert` | **1/5 (20%)** | 1/5 (20%) | Socket drift `30.3 -> 6.9 mm` (**`-23.4 mm`**), mean depth `39.0 -> 43.4 mm`, peak force `385.4 -> 263.4 N` |
+| **All G9** | **3 bimanual tasks × 2 cells** | **15/30 (50.0%)** | **1/30 (3.3%)** | **+46.7 pp** overall (`handoff 9/10`, `dual_carry 5/10`, `stabilize_insert` cuts drift **`-13.3 mm`**) |
+
+### G10 Closed-Loop Multi-Turn Agentic Workshop (`v1.0.0`)
+
+[Runner](../benchmarks/gauntlet10_agentic.py) · 500 Hz MuJoCo Panda · RealSense D435 noise · paired `rua_agentic` (`AgenticSession` multi-turn `observe -> plan -> execute -> verify -> replan` via zero-privilege `summarize_scene()`) vs `single_shot` (`Session` one-shot).
+
+| Provider & Model | Seeds | `surprise_blocked_zone` (Agentic / 1-Shot) | `surprise_two_zone_relocate` (Agentic / 1-Shot) | Total (Agentic / 1-Shot) | Mean XY err (mm) | Mean Ready |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Oracle Mock** | `300–304` | **5/5 (100%)** / 0/5 (0%) | **5/5 (100%)** / 0/5 (0%) | **10/10 (100%)** / **0/10 (0%)** | **4.6** / 289.8 | 0.00 s |
+| **DSH `deepseek-flash`** | `300–302` | **3/3 (100%)** / 2/3 (66.7%) | **3/3 (100%)** / 3/3 (100%) | **6/6 (100%)** / 5/6 (83.3%) | **6.4** / 69.9 | 19.44 s |
+| **Codex CLI `gpt-6.2-sol`** | `300–302` | 2/3 (66.7%) / 3/3 (100%) | **3/3 (100%)** / 1/3 (33.3%) | **5/6 (83.3%)** / 4/6 (66.7%) | **9.6** / 67.4 | **8.96 s** |
+
+### G11 Open-Vocabulary VFM Grounding & Closed-Loop Pick (`v1.0.0`, 96 paired queries)
+
+[Runner](../benchmarks/gauntlet11_vfm_grounding.py) · `openai/clip-vit-base-patch32` (`100%` active) vs deterministic `rua_geometry_only` on identical noisy RGB-D frames (`seeds 300–302`, 0 errors).
+
+| Suite | Method | Queries | Top-1 Accuracy | Mean Centroid Err | Closed-Loop Pick (`--execute`) | Mean Grounding |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `maniskill_ycb_clutter` | `rua_geometry_only` | 30 | 18/30 (60.0%) | 161.6 mm | 10/30 (33.3%) | 2.9 ms |
+| `maniskill_ycb_clutter` | **`rua_vfm` (CLIP ViT-B/32)** | 30 | **25/30 (83.3%, +23.3 pp)** | **77.3 mm (-52.2%)** | **15/30 (50.0%, +16.7 pp)** | 1893.0 ms |
+| `mujoco_relational` | `rua_geometry_only` | 18 | 16/18 (88.9%) | 30.9 mm | — | 5.9 ms |
+| `mujoco_relational` | **`rua_vfm` (CLIP ViT-B/32)** | 18 | **16/18 (88.9%, +0.0 pp)** | **30.9 mm** | — | 49.9 ms |
+
+### G1–G8 Upgraded Single-Arm & Chained-Agent Holdout (`v1.0.0`, seeds `300–304` / `300–302`)
+
+| Gauntlet | Suite / Scope | `v1.0.0` RUA Result | Paired Baseline / Notes |
+| --- | --- | --- | --- |
+| **G1** | 10 robots × `300–302` (150 eps) | 5 core arms **44/45 (97.8%)** (`Nom 15/15`, `Wir+ 15/15`, `Cam+ 14/15`); all 10 arms `15/30 / 15/30 / 14/30` | Wiring− `0/30` (1 clock-drift err on `UR5e s302`); Camera− `5/30`; `Panda/XArm7/Sawyer/Jaco` 9/9 (100%) |
+| **G2** | MuJoCo × `300–304` (100 eps) | **23/25 (92.0%)** (`tabletop 5/5, clutter 5/5, shelf 5/5, bin 5/5, divider 3/5`) | Top-down A `11/25 (44.0%, 149.2 N)` vs RUA `52.1 N`; Joint-RRT B `22/25 (88.0%)`; Oracle C `13/25 (52.0%)` |
+| **G2** | ManiSkill × `300–304` (40 eps) | `PickCube-v1` **5/5 (100%)**, `StackCube-v1` **2/5 (40%)** (`7/10 = 70%`) | `B · MPLib` unavailable under NumPy 2.2.6 ABI; Top-down A `8/10`, Oracle C `10/10` |
+| **G3** | Live Recovery × `300–304` (40 eps) | Recovery ON **20/20 (100.0%)** (`drop / knock / bump / rewire` 5/5 each) | Recovery OFF **0/20 (0.0%)**; XY err `9.8 mm`, peak force `22.0 N` vs `234.0 N` |
+| **G4** | Agent DX (`300–304` / `300–302`) | Mock **15/15 (100%)** · **Codex `gpt-6.2-sol`** **9/9 (100%)** · **DSH `deepseek-flash`** **9/9 (100%)** | `0` errors across all 33 eps; live ready `8.29–10.86 s` (`gpt-6.2-sol`) / `9.64–23.51 s` (`deepseek-flash`), tilt est `9.99°–10.00°` |
+| **G5** | Articulation × `300–304` (90 eps) | `Panda + XArm7` **26/30 (86.7%)** (`XArm7 15/15`, `Panda 11/15`); 6-DoF YAM door **2/5**, drawer `2/5` | Blind pull `20/30 (66.7%)`; doors **7/10 (70%)** vs `1/10 (10%)`; door/valve axis err **`0.011°–0.063°`** |
+| **G6** | Mating × `300–304` (40 eps) | MuJoCo **8/10 (80.0%)** (`XArm7 5/5`, `Panda 3/5`); ManiSkill `0/10` | MuJoCo open-loop **1/10 (10.0%)** (`XArm7 0/5`); XArm7 `45.0 mm` depth, `0.77 mm` rad, `0.0°` tilt |
+| **G7** | Non-Prehensile × `300–304` (50 eps) | MuJoCo **12/15 (80.0%)** (`push 5/5`, `upright 5/5`, `L-hook 2/5`); ManiSkill **12/30 (40.0%)** (`PushCube 4/5`, `PullCube 4/5`, `PokeCube 2/5`, `LiftPegUpright 2/5`) | MuJoCo open-loop push `0/5`; upright `0.00°` tilt (`12.45 N`); `PullCubeTool/PushT` `0/5` (zero `withdrawal_blocked`) |
+| **G8** | 4-Stage Workshop (`300–304` / `300–302`) | Mock **3/5 (60.0%)** (comp `5/5`) · **Codex `gpt-6.2-sol`** **3/3 (100.0%)** · **DSH `deepseek-flash`** **0/3 (0%, comp `1/3`)** | Live `gpt-6.2-sol`: `44.0 mm` depth, `0.88 mm` rad, `0.0°` tilt, `0.00 mm` drawer, `10.21 s` ready, `0` repairs |
+
+---
+
+## Historical Archive (`v0.2.0–v0.3.0`, seeds `100–119` / `200–209`)
 
 ## Scoring
 
@@ -979,6 +1036,27 @@ python -m benchmarks.render_showcase_v03 --demo all \
   --mjcf-dir "$RUA_MJCF_DIR" --output-dir "$out/showcase_v03"
 ```
 
+### Run the `v1.0.0` frontier schedules (`G9–G11`), showcase & Studio export
+
+```sh
+python -m benchmarks.gauntlet9_bimanual \
+  --robots Panda,XArm7 --seeds 300,301,302,303,304 \
+  --output "$out/g9_bimanual_holdout.json"
+
+python -m benchmarks.gauntlet10_agentic --provider mock \
+  --mjcf-path "$RUA_MJCF_DIR/franka_emika_panda/panda.xml" \
+  --seeds 300,301,302,303,304 --output "$out/g10_mock_holdout.json"
+
+python -m benchmarks.gauntlet11_vfm_grounding --execute \
+  --vfm-model openai/clip-vit-base-patch32 \
+  --seeds 300,301,302 --output "$out/g11_vfm_holdout.json"
+
+python -m benchmarks.render_showcase_v10 --demo all \
+  --mjcf-dir "$RUA_MJCF_DIR" --output-dir "$out/showcase_v10"
+
+rua studio "$out" --export "$out/rua_v10_studio.html"
+```
+
 ### Render the showcase
 
 [The renderer](../benchmarks/render_showcase.py) exports an MP4 at 20 fps, a PNG contact sheet and a JSON/Markdown receipt pair for each demo. The shelf view uses a dedicated presentation camera. The settling overlay reports retrospective episode peaks. The seed-100 recovery replay is separate from G3's 200–209 evaluation.
@@ -1000,6 +1078,33 @@ done
 ```
 
 The ledger identifies the original sealed payloads. Recomputed digests matched all eight summaries. Low and Mock include 2 and 5 additional open-loop rows respectively. The payloads record runtime versions and episode data but omit a source commit and complete asset revisions. The [milestones](../ROADMAP.md) describe repository history. These commands reproduce the evaluation schedules. New timings, model outputs and MPLib sampling can change results and will change receipt digests.
+
+### `v1.0.0` Sealed Holdout Receipts (`seeds 300–304` / `300–302`)
+
+| Receipt stem | Episodes | SHA-256 of canonical payload |
+| --- | ---: | ---: |
+| `g1_embodiment_holdout` | 150 | `f7ee02621177534ef7552e1bb19ef0c9fa2663b1eaf8805fe23197acf5740801` |
+| `g2_mujoco_holdout` | 100 | `fd70f5684eb23e15bbb17fa822ecfdb72bb69893f7f533b29d8937593fd0f51d` |
+| `g2_maniskill_holdout` | 40 | `cd024986684cbdc2df562bf5113f6f4c11f5d866f8641da30e35d0c7abb6efe9` |
+| `g3_recovery_holdout` | 40 | `46d3504b0b31270541b6e9db41b909b2c24be9733a1df86028dd5d390ca08396` |
+| `g4_mock_holdout` | 15 | `e9203f72249d3ec4ea0affa89379a677493beafb1c47ab6cf8bfd3b23f0082a4` |
+| `g4_codex_holdout` | 9 | `951b7170cd9afa4b5f6bbb5af3dac41124cd5ca58c7bcff464c3c56a6e765cf6` |
+| `g4_dsh_holdout` | 9 | `071d1acd1b96e8cee6f9a4b4f9e0b091dce92f934e5597164b7d6694eca56e1e` |
+| `g5_articulated_holdout` | 90 | `540d888ca3f4dcf37388650dd160d01ecd920c1f759a0219789ecd40160234b4` |
+| `g6_mujoco_holdout` | 20 | `cfdc002999658b7b04a9c3a49098522e221eb9073559a304aba80090f6390994` |
+| `g6_maniskill_holdout` | 20 | `1ca846794ea8d741c902a86578ba144e2066fbbe0f38b4caec0ef8063518ea28` |
+| `g7_mujoco_holdout` | 20 | `ccf51ddfc5b086d3fd2d56d4cc7314d53f6cff62d569fafccc787c2692a79384` |
+| `g7_maniskill_holdout` | 30 | `a1217ade31e19f12346c09b83f25c8f199b0921a9e9b8a8cae312aef050bcfa1` |
+| `g8_mock_holdout` | 5 | `1050f9a7be1805dd9e6aad316168720cfccbe9620edf8d87834d63f864282f5e` |
+| `g8_codex_holdout` | 3 | `f10b280bc9eb4917866685a7caaa6013d8f0d8a343a565b271bb82cd48c0c31f` |
+| `g8_dsh_holdout` | 3 | `d9eb12b023a75aa17007dd1f0018ffdb88f120e6e89b58ed06f660f27a5c3cb2` |
+| `g9_bimanual_holdout` | 60 | `7b8855970a6aa0fc55e72466233efc5a308fd2b3df9a340b8299b5b9d6eba957` |
+| `g10_mock_holdout` | 20 | `d0ab277d213d9ab5fe0779af12cd6218a2adeb1f2f0c0344d8ac045f32c7dd53` |
+| `g10_codex_holdout` | 12 | `cb9fd0cf3633304479876ba6e21e8dd3b600775ffb354c0f91601ada3fc2d20f` |
+| `g10_dsh_holdout` | 12 | `6e5d0b337a29255c9204ee021c9d8bda3caaecc8dd3335ef2f36c645ea808ef2` |
+| `g11_vfm_holdout` | 96 | `d243a668f11507bd171f0590eaa1cf32ff8b21ba3337e2cfc5ad7586232d27b5` |
+
+### `v0.2.0–v0.3.0` Historical Receipts (`seeds 100–119` / `200–209`)
 
 | Receipt stem | Rows | SHA-256 of canonical payload |
 | --- | ---: | ---: |

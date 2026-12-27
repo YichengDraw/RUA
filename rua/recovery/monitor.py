@@ -73,8 +73,18 @@ class DisturbanceMonitor:
         self._prev_q: np.ndarray | None = None
         self._carry_ref_width: float | None = None
         self._carry_ref_effort: float | None = None
+        self._free_effort_baseline: float = 0.0
         self._streaks: dict[str, tuple[int, int]] = {}
         self._last_emitted_step: dict[str, int] = {}
+
+    def observe_free_effort(self, obs: RobotObservation) -> None:
+        """Record steady-state gravity torque during unmonitored free-space motion."""
+        if obs.effort is None:
+            return
+        arm_idx, _ = self._resolve_channels(obs)
+        effort = float(np.max(np.abs(obs.effort[arm_idx]), initial=0.0))
+        if effort > 0.0:
+            self._free_effort_baseline = max(self._free_effort_baseline, effort)
 
     def reset(self) -> None:
         """Clear transient histories, retaining the table baseline and actuator map."""
@@ -314,7 +324,14 @@ class DisturbanceMonitor:
         effort = 0.0
         if obs.effort is not None:
             effort = float(np.max(np.abs(obs.effort[arm_idx]), initial=0.0))
-        spike = effort > cfg.effort_spike_threshold
+        if error < 0.08 and self._phase in ("idle", "approach") and effort > 0.0:
+            # Track steady-state gravity torque on heavy industrial arms without
+            # letting a high-error collision raise the baseline.
+            self._free_effort_baseline = max(self._free_effort_baseline, effort)
+        threshold = cfg.effort_spike_threshold
+        if self._free_effort_baseline > threshold:
+            threshold = 1.6 * self._free_effort_baseline
+        spike = effort > threshold
         # Reversed actuation also produces a tracking error. Let its dedicated
         # detector debounce that signature without reporting a blockage first.
         blocked = error > cfg.stall_error_rad and "motor_fault" not in self._streaks

@@ -16,9 +16,10 @@ if __name__ == "__main__" and not __package__:
 
 from benchmarks.auditor import write_report
 from benchmarks.baselines import BudgetExceeded, SensorHAL, error_row, seeds
+from benchmarks.gauntlet2_clutter import MANI_STEP_RAD
 from benchmarks.gauntlet5_articulated import check_initial, mujoco_trials, settle
 from rua.engine import UniversalManipulationEngine
-from rua.mating import estimate_socket_entry_from_cloud
+from rua.mating import SocketEntryPose, estimate_socket_entry_from_cloud
 from rua.morphology import MorphologyAnalyzer
 from rua.perception import ScenePerceiver
 from rua.sim import ManiSkillHAL, RealisticDepthNoise
@@ -28,6 +29,7 @@ from rua.types import Transform
 METHODS = ("rua_compliant_spiral", "open_loop_direct")
 MANI_LIMITS = {"PegInsertionSide-v1": 100, "PlugCharger-v1": 200}
 MANI_TASKS = tuple(MANI_LIMITS)
+SIDE_TRANSIT_STEP_RAD = 0.55
 PAD_TASKS = ("PushCube-v1", "PullCube-v1", "PokeCube-v1", "PushT-v1")
 PANDA_BASE = (-0.615, 0.0, 0.0)
 
@@ -97,12 +99,16 @@ def _mate(engine, row, max_steps, peg="red", socket="socket", axis=(0., 0., -1.)
     # The charger's 0.5 mm clearance needs a finer sweep than the side peg.
     # A 1.15 mm pitch gives 0.69 mm between turns and adjacent samples.
     pitch = 0.00115 if row.get("scene") == "PlugCharger-v1" else None
+    # Keep the upright peg's probes close to the observed socket centre.
+    radius = 0.010 if abs(axis[2]) >= 0.5 else 0.015
     row.update(peg_query=peg, socket_query=socket, insert_axis=axis, target_depth_m=depth,
-               enable_spiral_search=enabled, enable_compliance=enabled, spiral_pitch_m=pitch)
+               enable_spiral_search=enabled, enable_compliance=enabled,
+               search_radius_m=radius, spiral_pitch_m=pitch)
     start = perf_counter()
     try:
         return engine.mate(peg, socket, insert_axis=axis, target_depth_m=depth,
-                           scene=scene, socket_entry=socket_entry, spiral_pitch_m=pitch,
+                           scene=scene, socket_entry=socket_entry, search_radius_m=radius,
+                           spiral_pitch_m=pitch,
                            enable_spiral_search=enabled, enable_compliance=enabled,
                            release_after=True, max_steps=max_steps)
     finally:
@@ -146,6 +152,19 @@ def _native_morphology(task):
     return morph
 
 
+class _SideMatingEngine(UniversalManipulationEngine):
+    """Keep the original observed opening alongside the engine's grasp-adjusted TCP."""
+
+    def __init__(self, sensor, morph, *, paired_slots):
+        super().__init__(sensor, morph, max_step_rad=MANI_STEP_RAD)
+        self.paired_slots = paired_slots
+
+    def _insertion_pose(self, center, *args, **kwargs):
+        pose = super()._insertion_pose(center, *args, **kwargs)
+        return SocketEntryPose(pose.p, pose.R, center, self.paired_slots,
+                               transit_step_rad=SIDE_TRANSIT_STEP_RAD)
+
+
 def _native_episode(hal, morph, row, shared, run_task):
     task = row["scene"]
     obs = check_initial(row, hal.reset(seed=row["seed"]), shared)
@@ -169,7 +188,12 @@ def _native_episode(hal, morph, row, shared, run_task):
 
     sensor = SensorHAL(hal, on_step=after_step, max_steps=row["control_budget"])
     sensor.initial = sensor.last = obs
-    engine = UniversalManipulationEngine(sensor, morph)
+    if task in MANI_TASKS:
+        # Both methods use the G2 pickup rate and a separate free alignment rate.
+        engine = _SideMatingEngine(sensor, morph, paired_slots=task == "PlugCharger-v1")
+        row.update(max_step_rad=engine.max_step_rad, transit_step_rad=SIDE_TRANSIT_STEP_RAD)
+    else:
+        engine = UniversalManipulationEngine(sensor, morph)
     start = perf_counter()
     try:
         trace = run_task(engine, row, goal, row["control_budget"])

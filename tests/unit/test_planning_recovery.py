@@ -243,6 +243,153 @@ def test_motion_planner_direct_fast_path():
     np.testing.assert_allclose(traj.waypoints[-1], q_goal)
 
 
+def test_nearest_equivalent_respects_turn_limits_and_slides():
+    from dataclasses import replace
+
+    arm = _make_6dof_arm()
+    joints = list(arm.arm_joints)
+    joints[0] = replace(joints[0], lower=-math.tau, upper=math.tau)
+    joints[1] = replace(joints[1], joint_type="prismatic", lower=-8., upper=8.)
+    joints[3] = replace(joints[3], joint_type="continuous", lower=-math.tau, upper=math.tau)
+    planner = MotionPlanner(replace(arm, arm_joints=tuple(joints)))
+    target = np.array([-6.15, -6.2, 2.1, 6.1, .2, .1])
+    current = np.array([6.15, 6.2, -2.1, -.1, .2, .1])
+    # Joint 0's nearest two-turn shift crosses its upper stop. One turn fits.
+    # A slide and a narrow elbow must retain their original coordinates.
+    near = planner.nearest_equivalent_q(target, current)
+    np.testing.assert_allclose(near - target, [math.tau, 0., 0., -math.tau, 0., 0.])
+    assert planner._within_limits(near)
+    np.testing.assert_allclose(planner.forward_kinematics(near).R,
+                               planner.forward_kinematics(target).R, atol=1e-12)
+    np.testing.assert_allclose(planner.forward_kinematics(near).p,
+                               planner.forward_kinematics(target).p, atol=1e-12)
+
+
+def test_restarted_ik_shortens_wrist_transit_but_exact_joint_goal_is_preserved():
+    from dataclasses import replace
+
+    arm = _make_6dof_arm()
+    wrist = replace(arm.arm_joints[-1], lower=-math.tau, upper=math.tau)
+    home = arm.home_q.copy()
+    home[-1] = -.1
+    planner = MotionPlanner(replace(arm, arm_joints=(*arm.arm_joints[:-1], wrist), home_q=home),
+                            check_self_collision=False)
+    start = home.copy()
+    start[-1] = math.tau - .2
+    # Limit the first solve to one evaluation so only the home restart converges.
+    target = planner.forward_kinematics(home)
+    goal, ok, _ = planner._kin.solve_ik(target, start, max_iters=1, restarts=0)
+    assert ok and goal[-1] == pytest.approx(math.tau - .1)
+    short = planner.plan(start, goal)
+    assert short.success and len(short.waypoints) <= 3
+    explicit = planner.plan(start, home)
+    assert explicit.success
+    np.testing.assert_allclose(explicit.waypoints[-1], home)
+
+
+def _slide_and_divider():
+    from dataclasses import replace
+
+    # A two-axis slide carries a sphere above a table with a low divider.
+    arm = _make_6dof_arm()
+    joints = tuple(
+        JointSpec(name, "prismatic", axis, Transform.identity(), 0., .30, i)
+        for i, (name, axis) in enumerate(zip(("x", "z"), np.eye(3)[::2]))
+    )
+    cap = LinkCapsule(1, np.zeros(3), np.zeros(3), .010)
+    morph = replace(arm, arm_joints=joints, capsules=(cap,), home_q=None,
+                    hand=replace(arm.hand, tcp_offset=np.zeros(3)))
+    wall = _sample_box_points((.14, -.03, 0.), (.15, .03, .075), spacing=.005)
+    field = ESDFBuilder.build(wall, table_z_m=0., voxel_size=.005,
+                              bounds=(np.array([-.1, -.1, -.05]), np.array([.4, .1, .4])))
+    return morph, field
+
+
+def test_final_shortcuts_remove_bends_without_cutting_the_payload_corner():
+    planner = MotionPlanner(*_slide_and_divider())
+    t = np.linspace(0., 1., 33)
+    arc = np.column_stack((.28 * t, .06 + .11 * np.sin(math.pi * t)))
+    opts = dict(esdf=planner.esdf, attached_radius_m=.025, min_clearance_m=.008,
+                check_step=.01)
+    assert not planner._path_clearance(arc[[0, -1]], **opts)[0]
+    corners = planner._shortcut_path(list(arc), **opts)
+    assert 2 < len(corners) < len(arc) // 2
+    dense = planner._resample_polyline(corners, max_step_rad=.004)
+    np.testing.assert_allclose(dense[[0, -1]], arc[[0, -1]])
+    assert np.max(np.linalg.norm(np.diff(dense, axis=0), axis=1)) <= .004 + 1e-12
+    assert all(np.any(np.all(dense == c, axis=1)) for c in corners)
+    assert planner._path_clearance(dense, **opts)[0]
+
+
+def test_carried_sphere_can_only_escape_shallow_scene_overlap():
+    planner = MotionPlanner(*_slide_and_divider())
+    field = planner.esdf
+    radius = .0469
+    start, lift = np.array([0., .0226]), np.array([0., .10])
+    assert planner.state_clearance(start) > .008
+    direct = planner.plan(start, lift, attached_radius_m=radius)
+    assert direct.success and direct.planner == "direct"
+    assert direct.min_clearance_m == pytest.approx(-.0243)
+    for a, b in (([0., .021], lift), (start, [0., .028]), (start, [0., .050]),
+                 ([0., .050], lift), (start, [0., .31])):
+        result = planner.plan(a, b, attached_radius_m=radius)
+        assert not result.success and result.iterations == 0
+
+    # Reject initial worsening, a plateau, and loss of margin after escaping.
+    for heights in ((.0226, .02, .1), (.0226, .03, .03, .1), (.0226, .08, .05, .1)):
+        path = np.column_stack((np.zeros(len(heights)), heights))
+        ok, _ = planner._path_clearance(path, esdf=field, attached_radius_m=radius,
+                                       min_clearance_m=.008, check_step=.01, allow_escape=True)
+        assert not ok
+
+    goal = np.array([.28, .09])
+    detour = planner.plan(start, goal, attached_radius_m=radius)
+    assert detour.success and detour.planner.startswith("rrt_connect")
+    np.testing.assert_allclose(detour.waypoints[[0, -1]], [start, goal])
+    samples = np.concatenate([np.linspace(a, b, 41, endpoint=False)
+                              for a, b in zip(detour.waypoints, detour.waypoints[1:])])
+    gaps = planner._clearances(samples, field, radius)
+    clear = np.flatnonzero(gaps >= .008)[0]
+    assert np.all(np.diff(gaps[:clear + 1]) > 0) and np.all(gaps[clear:] >= .008)
+
+
+def test_idle_uses_open_jaw_escape_and_rechecks_the_reverse_corridor(monkeypatch):
+    from types import SimpleNamespace
+
+    from rua.engine import UniversalGraspPlaceEngine
+    from rua.types import PlannedTrajectory
+
+    arm, field = _slide_and_divider()
+    hal = SimpleNamespace(capabilities=SimpleNamespace(live_physics=True))
+    engine = UniversalGraspPlaceEngine(hal, arm)
+    engine.esdf = field
+    executed = []
+
+    def capture(obs, waypoints, **kwargs):
+        executed.append(waypoints)
+        return obs, None
+
+    monkeypatch.setattr(engine, "_execute_waypoints", capture)
+    opened = arm.hand.max_aperture_m
+    idle = dict(phase="idle", grip_width_m=opened)
+    _, clearance, _ = engine._plan_and_move(_make_obs([0., .0096]), np.array([0., .1]), **idle)
+    assert clearance == pytest.approx(-.0004)
+    with pytest.raises(RuntimeError, match="no_safe_idle_path"):
+        engine._plan_and_move(_make_obs([0., .005]), np.array([0., .1]), **idle)
+
+    # Both ends clear the table, but a straight return crosses the divider.
+    home, pre = np.array([.28, .0266]), np.array([0., .020])
+    engine._plan_and_move(_make_obs(home), pre, grip_width_m=opened)
+    approach = executed[-1]
+    blocked = PlannedTrajectory(np.stack([pre, home]), .01, .0, "rrt_connect", False)
+    monkeypatch.setattr(engine.planner, "plan", lambda *args, **kw: blocked)
+    engine._plan_and_move(_make_obs(pre), home, **idle)
+    np.testing.assert_allclose(executed[-1][1:-1], approach[::-1])
+    engine._approach_path = np.stack([home, pre])
+    with pytest.raises(RuntimeError, match="no_safe_idle_path"):
+        engine._plan_and_move(_make_obs(pre), home, **idle)
+
+
 def test_home_capsule_overlap_is_pair_specific_and_cannot_deepen():
     from dataclasses import replace
 
@@ -260,6 +407,8 @@ def test_home_capsule_overlap_is_pair_specific_and_cannot_deepen():
     assert planner.plan(home, away).success
     assert planner.state_clearance(deeper) < 0
     assert not planner.plan(deeper, away, min_clearance_m=0.).success
+    field = ESDFBuilder.build(None, table_z_m=0.)
+    assert not planner.plan(deeper, away, esdf=field).success
     assert planner.state_clearance(home, attached_radius_m=0.5) < 0
 
     # A different capsule on the same link must not inherit the allowance.
@@ -863,6 +1012,46 @@ def test_live_drop_and_camera_bump_on_panda_sensor_trace():
     assert monitor.check_camera_bump(tilt(4.001), 0.).kind == "camera_bump"
     monitor.acknowledge("camera_bump")
     assert monitor.check_camera_bump(tilt(0.), -0.0181).kind == "camera_bump"
+
+
+@pytest.mark.parametrize("response", ["lag", "blocked", "spike"])
+def test_monitored_carry_waits_for_lag_without_masking_obstructions(response):
+    from types import SimpleNamespace
+
+    from rua.engine import UniversalGraspPlaceEngine
+
+    commands = []
+    goal = np.r_[1.2, np.zeros(5)]
+
+    def step(action, *, mode):
+        repeated = bool(commands) and action[0] == commands[-1]
+        commands.append(action[0])
+        # Slow encoder trace advances 50 mrad/tick against 80 mrad commands.
+        q = np.zeros(6)
+        if response != "blocked":
+            q[0] = min(action[0], .05 * len(commands))
+        effort = np.zeros(6)
+        if response == "spike" and repeated:
+            effort[0] = 160.
+        return _make_obs(q, effort=effort)
+
+    caps = SimpleNamespace(live_physics=True, gripper_width_index=None)
+    engine = UniversalGraspPlaceEngine(SimpleNamespace(capabilities=caps, step=step), _make_6dof_arm())
+    obs, event = engine._move_joint_linear(
+        _make_obs(np.zeros(6)), goal, phase="carry", check_monitor=True, settle_ticks=6,
+    )
+    assert np.any(np.diff(commands) == 0.)
+    if response == "lag":
+        assert event is None
+        np.testing.assert_allclose(obs.q, goal)
+    else:
+        assert event.kind == "obstruction"
+        if response == "blocked":
+            assert event.detail["cause"] == "tracking_error"
+            assert event.detail["consecutive_ticks"] == engine.monitor.config.stall_debounce_ticks
+        else:
+            assert event.detail["cause"] == "effort_spike"
+            assert np.count_nonzero(np.diff(commands) == 0.) == 1
 
 
 def test_industrial_arm_gravity_and_moving_obstruction():

@@ -8,7 +8,8 @@ from math import asinh, ceil, cos, hypot, pi, sin, sqrt
 
 import numpy as np
 
-from rua.types import normalize, rodrigues
+from rua.hal.contract import CameraFrame
+from rua.types import Transform, normalize, rodrigues
 
 
 def orthonormal_basis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -158,21 +159,34 @@ class ContactMonitor:
         )
 
 
-def _entry_plane(points: np.ndarray, hint: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Fit the first well-supported face along the approach, ignoring sidewalls."""
+def _entry_plane(
+    points: np.ndarray, hint: np.ndarray, *, occluded: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a supported face along the approach, ignoring sidewalls."""
     n = hint
     axial = points @ hint
     front, back = np.quantile(axial, [0.02, 0.98])
     band = points[axial <= front + 0.20 * (back - front) + 0.0015]
     center = np.median(band, axis=0)
-    tol = 0.002
-    # A tilted face can extend outside the initial band. Score candidates on
-    # all returns, penalizing points in front of the fitted face.
-    pool = points[axial <= np.quantile(axial, 0.45)]
+    tol = 0.004 if occluded else 0.002
+    # In a wrist view the held shaft can precede the socket, so prefer the
+    # dominant face. A segmented socket cloud favours the first face.
+    pool = points if occluded else points[axial <= np.quantile(axial, 0.45)]
     rng = np.random.default_rng(0)
+    a, b, c = rng.choice(pool, size=(96, 3)).transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    if occluded:
+        # Vote once per patch of face area: the same patch on a nearby tool
+        # can occupy many more pixels. Also try axial slices when a small
+        # face among many sidewall returns rarely supplies a whole triple.
+        u, v, _ = orthonormal_basis(hint)
+        patches = np.floor(points @ np.column_stack((u, v)) / tol)
+        cell = np.unique(patches, axis=0, return_inverse=True)[1].ravel()
+        slices = np.arange(axial.min(), axial.max() + tol, tol)[:, None] * hint
+        a = np.vstack((a, slices))
+        normals = np.vstack((normals, np.broadcast_to(hint, slices.shape)))
     best = -np.inf
-    for a, b, c in rng.choice(pool, size=(96, 3)):
-        normal = np.cross(b - a, c - a)
+    for anchor, normal in zip(a, normals):
         if np.linalg.norm(normal) < 1e-10:
             continue
         normal = normalize(normal)
@@ -180,10 +194,14 @@ def _entry_plane(points: np.ndarray, hint: np.ndarray) -> tuple[np.ndarray, np.n
             normal = -normal
         if normal @ hint < 0.85:
             continue
-        depth = (points - a) @ normal
-        score = np.count_nonzero(abs(depth) < tol) - 2 * np.count_nonzero(depth < -tol)
+        depth = (points - anchor) @ normal
+        inliers = abs(depth) < tol
+        if occluded:
+            score = np.count_nonzero(np.bincount(cell[inliers])) * (normal @ hint)
+        else:
+            score = np.count_nonzero(inliers) - 2 * np.count_nonzero(depth < -tol)
         if score > best:
-            best, center, n = score, a, normal
+            best, center, n = score, anchor, normal
     for _ in range(2):
         face = points[abs((points - center) @ n) < tol]
         if len(face) < 3:
@@ -192,9 +210,191 @@ def _entry_plane(points: np.ndarray, hint: np.ndarray) -> tuple[np.ndarray, np.n
         _, _, vt = np.linalg.svd(face - center, full_matrices=False)
         normal = vt[-1]
         n = normal if normal @ hint >= 0 else -normal
+        if occluded and n @ hint < 0.85:
+            raise ValueError("socket face turned away from the approach")
     if n[2] < -np.cos(np.deg2rad(1)):
         n = np.array([0.0, 0.0, -1.0])
     return center, n
+
+
+def _opening_offset(
+    rim: np.ndarray,
+    opening: np.ndarray,
+    uv: np.ndarray,
+    paired_slots: bool | None,
+    *,
+    horizontal_face_only: bool = False,
+) -> np.ndarray | None:
+    """Find a bore or the midpoint of two similarly sized blade openings."""
+    from scipy import ndimage
+    from scipy.spatial import ConvexHull, QhullError
+
+    solid = rim & ~opening
+    closed = ndimage.binary_closing(solid, structure=np.ones((3, 3), bool), iterations=2)
+
+    def locate(labels: np.ndarray, support: np.ndarray) -> np.ndarray | None:
+        slots = []
+        cavity = None
+        for i in np.argsort(support[1:])[::-1] + 1:
+            if support[i] < 3:
+                break
+            # Exclude narrow cracks leading out of a bore, even when they
+            # contain zero depth. Keep thin blade slots erased by closing.
+            mask = (labels == i) & opening
+            if paired_slots is not True and np.count_nonzero(mask & ~closed) >= 6:
+                mask &= ~closed
+            pixels = uv[mask]
+            lo, hi = np.quantile(pixels, [0.02, 0.98], axis=0)
+            center, span = (lo + hi) / 2, hi - lo
+            if (cavity is None and support[i] >= 6
+                    and span.min() >= 0.004 and span.max() <= 0.050):
+                if paired_slots is False or (paired_slots is None and span.max() >= 0.020):
+                    return center
+                cavity = center
+            if paired_slots is not False and span.max() < 0.020:
+                for other, size in slots:
+                    separation = np.linalg.norm(other - center)
+                    if support[i] >= 0.25 * size and 0.004 <= separation <= 0.035:
+                        return (center + other) / 2
+                slots.append((center, support[i]))
+        return None if paired_slots else cavity
+
+    # Closing bridges cracks. Subtract the original face to keep pixel-thin
+    # slots. Reject a whole enclosed gap if a finger hides much of the bore.
+    gaps, count = ndimage.label(ndimage.binary_fill_holes(closed) & ~solid)
+    support = np.bincount(gaps[opening], minlength=count + 1)
+    rejected = support < 0.75 * np.bincount(gaps.ravel())
+    rejected[0] = False
+    support[rejected] = 0
+    target = locate(gaps, support)
+    if target is not None:
+        return target
+
+    # On a broken rim, the mouth can connect to the background. Restrict
+    # the second search to the inner 80% of the dominant bright face.
+    labels, count = ndimage.label(closed | solid)
+    if not count:
+        return None
+    largest = np.argmax(np.bincount(labels[solid])[1:]) + 1
+    face = uv[solid & (labels == largest)]
+    if len(face) < 24:
+        return None
+    lo, hi = np.quantile(face, [0.01, 0.99], axis=0)
+    midpoint = (lo + hi) / 2
+    inside = np.all(abs(uv - midpoint) <= 0.40 * (hi - lo), axis=-1)
+    # Use only opening pixels here. Foreground connected to the outside can
+    # dominate an unbounded gap. Exclude exterior corners of tilted faces.
+    # Only reject gaps that were enclosed even before bridging cracks.
+    blocked = rejected[gaps] & ndimage.binary_fill_holes(solid)
+    inside &= opening & ~blocked
+    try:
+        edges = ConvexHull(face).equations
+    except QhullError:
+        return None
+    inside[inside] = np.all(uv[inside] @ edges[:, :2].T + edges[:, 2] <= 0, axis=1)
+    candidates, _ = ndimage.label(inside)
+    target = locate(candidates, np.bincount(candidates.ravel()))
+    if target is None and paired_slots:
+        # On a tall wall-outlet stand, the lower stand shifts the vertical face
+        # midpoint down while the horizontal face centre stays aligned with the slots.
+        return np.array([midpoint[0], 0.0]) if horizontal_face_only else midpoint
+    return target
+
+
+def refine_socket_entry_from_hand_camera(
+    frame: CameraFrame,
+    entry_point: np.ndarray,
+    insert_axis: np.ndarray,
+    *,
+    wrist_pose: Transform | None = None,
+    paired_slots: bool | None = None,
+) -> np.ndarray | None:
+    """Correct a side insertion TCP target laterally using a calibrated close-up.
+
+    The held tool extends along the approach from the TCP. Its length and
+    the contact depth stay unchanged. Auto mode requires a cavity or two
+    slots. A known paired socket can also use its bright face midpoint.
+    """
+    depth, K = frame.depth_m, frame.intrinsics
+    if depth is None or K is None or frame.extrinsics is None:
+        return None
+    camera = Transform.from_matrix(frame.extrinsics)
+    if frame.frame == "wrist":
+        if wrist_pose is None:
+            return None
+        camera = wrist_pose @ camera
+    u, v, n = orthonormal_basis(insert_axis)
+    entry = np.asarray(entry_point, dtype=float)
+    side = abs(n[2]) < 0.35
+    # Apply the table prior only when the entry is elevated above world Z=0.
+    # In a socket-relative frame the origin can be at the mouth itself.
+    elevated = side and entry[2] > 0.050
+    if elevated:
+        u = normalize(np.cross([0., 0., 1.], n))
+        v = np.cross(n, u)
+        width, height = (0.100, 0.085) if paired_slots else (0.105, 0.085)
+        floor = 0.025
+    plane = np.column_stack((u, v))
+
+    def in_window(points: np.ndarray) -> np.ndarray:
+        if elevated:
+            dz = points[..., 2]
+            return (abs(points @ u) <= width) & (entry[2] + dz >= floor) & (dz <= height)
+        return np.all(abs(points @ plane) <= 0.110, axis=-1)
+
+    # Keep the pixel grid, including missing returns, so a dark slot with
+    # invalid depth can still be intersected with the surrounding face.
+    y, x = np.indices(depth.shape, dtype=float)
+    try:
+        rays = np.stack((x, y, np.ones_like(x)), axis=-1) @ (camera.R @ np.linalg.inv(K)).T
+    except np.linalg.LinAlgError:
+        return None
+    delta = camera.p - entry + depth[..., None] * rays
+    axial = delta @ n
+    front, back = (0.030, 0.300) if side else (0.025, 0.240)
+    valid = depth > 0
+    if elevated:
+        valid &= entry[2] + delta[..., 2] >= floor
+    near = valid & (axial >= front) & (axial <= back) & in_window(delta)
+    points = delta[near]
+    if len(points) < 24:
+        return None
+    try:
+        stride = ceil(len(points) / 2048)
+        face, normal = _entry_plane(points[::stride], n, occluded=True)
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+    if normal @ n < 0.85:
+        return None
+
+    # Intersect rays at the mouth, not at the bottom of the recess. The
+    # latter shifts the apparent opening sideways in an oblique wrist view.
+    incidence = rays @ normal
+    distance = (entry + face - camera.p) @ normal
+    z = np.divide(distance, incidence, out=np.zeros_like(incidence), where=incidence > 0.1)
+    mouth = camera.p - entry + z[..., None] * rays
+    uv = mouth @ plane
+    roi = (z > 0) & in_window(mouth) & (valid | (depth == 0))
+    residual = depth - z
+    rim = roi & valid & (abs(residual) <= 0.008)
+    if elevated and paired_slots:
+        upper = rim & (abs(delta[..., 2]) <= 0.045)
+        if np.count_nonzero(upper) >= 24:
+            rim = upper
+    if np.count_nonzero(rim) < 24:
+        return None
+    opening = (depth == 0) | (residual > 0.008)
+    if frame.rgb is not None:
+        light = frame.rgb.mean(axis=-1)
+        opening |= rim & (light < 0.62 * np.median(light[rim]))
+    offset = _opening_offset(
+        rim, roi & opening, uv, paired_slots, horizontal_face_only=elevated,
+    )
+    if offset is None:
+        return None
+    # A tilted approach gives each metre along v only v[2] metres of rise.
+    limit = np.array([0.100, 0.035 / v[2]]) if elevated else 0.100
+    return entry + plane @ np.clip(offset, -limit, limit)
 
 
 def _cavity_center(

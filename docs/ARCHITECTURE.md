@@ -6,17 +6,18 @@ A shelf transfer illustrates the two entry points. Give [`UniversalGraspPlaceEng
 
 ## Module map and two-zone firewall
 
-The v0.3.0 package contains **68 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
+The `v1.0.0` package contains **74 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
 
 | Zone | Files | Responsibility |
 | --- | ---: | --- |
-| 1 · [Package root](../rua/__init__.py) | 18 | Public API, shared types, `UniversalManipulationEngine` entry point, session, program, pipeline, events, registry, CLI and receipts |
+| 1 · [Package root](../rua/__init__.py) | 20 | Public API, shared types, `UniversalManipulationEngine` entry point, `Session`, `AgenticSession` (`agentic.py`), offline HTML5 `studio.py`, program, pipeline, events, registry, CLI and receipts |
 | 1 · [hal](../rua/hal/__init__.py), [providers](../rua/providers/__init__.py) | 3 + 5 | Sensor contract, offline device, planner protocol, mock, HTTP and CLI transports |
 | 1 · [primitives](../rua/primitives/__init__.py) except `manipulation.py` | 3 | Policy contracts, registry and basic joint, hold and jaw actions |
 | 2 · [morphology](../rua/morphology/__init__.py), [calibration](../rua/calibration/__init__.py) | 4 + 3 | Robot topology, kinematics, actuator identification and camera fitting |
-| 2 · [perception](../rua/perception/__init__.py), [grasp](../rua/grasp/__init__.py) | 4 + 3 | Scene reconstruction, object queries, grasp and placement candidates |
+| 2 · [perception](../rua/perception/__init__.py), [grasp](../rua/grasp/__init__.py) | 4 + 3 | Scene reconstruction, optional VFM open-vocab grounding (`vfm.py`), grasp and placement candidates |
 | 2 · [planning](../rua/planning/__init__.py), [recovery](../rua/recovery/__init__.py), [manipulation](../rua/primitives/manipulation.py) | 3 + 3 + 1 | 3D ESDF paths, event detection, retries and 11-primitive shared action runtime |
 | 2 · [articulation](../rua/articulation/__init__.py), [mating](../rua/mating/__init__.py), [nonprehensile](../rua/nonprehensile/__init__.py) | 3 + 3 + 4 | Online 1-DoF screw-axis ID & manifold tracking (M2), compliant spiral mating (M3), planar pushing, uprighting, surface tracing & virtual tool-tip frames (M4) |
+| 2 · [bimanual](../rua/bimanual/__init__.py) | 4 | Dual-arm `DualArmMuJoCoHAL`, capsule-pair `DualArmCollisionChecker`, and `BimanualCoordinator` for handoff, coupled dual-carry and stabilized insertion (M5) |
 | 2 · [sim](../rua/sim/__init__.py), [hardware](../rua/hardware/__init__.py) | 4 + 4 | MuJoCo, ManiSkill, sensor noise, device bridges and safety limits |
 
 **Zone 1** directly imports only standard-library modules, NumPy and RUA modules. [Package exports](../rua/__init__.py) resolve lazily. Importing `rua` or using the offline session requires only NumPy. Selecting the full engine pulls in Zone 2 geometry modules, some of which import SciPy at module load.
@@ -83,14 +84,18 @@ The planner first tests a direct joint path. When blocked, RRT-Connect grows two
 
 The G3 runner fixes the pinch and wrist orientation, adds a sensor-based target reacquisition step after a knock and controls the single retry. Those results apply to that configuration.
 
-## Universal manipulation modes (`v0.3.0`)
+## Universal manipulation modes (`v1.0.0`)
 
-`UniversalManipulationEngine` (backwards-compatible alias `UniversalGraspPlaceEngine`) unifies four zero-privilege manipulation modes over the same `RobotHAL`, morphology, ESDF planner, and bounded DSL runtime:
+`UniversalManipulationEngine` (backwards-compatible alias `UniversalGraspPlaceEngine`) unifies four single-arm zero-privilege manipulation modes over the same `RobotHAL`, morphology, ESDF planner, and bounded DSL runtime, while `BimanualCoordinator`, `AgenticSession`, `OpenVocabGrounder`, and `rua studio` extend RUA to dual-arm coordination, closed-loop agentic replanning, open-vocabulary grounding, and offline cryptographic receipt inspection:
 
 1. **M1 · Prehensile Grasp & Place (`pick_and_place`)** — 6-DoF grasp synthesis, coupled placement feasibility, 3D ESDF RRT-Connect + CHOMP-lite transit, and 500 Hz disturbance recovery.
 2. **M2 · Articulated Manipulation (`articulate` · [`rua/articulation/`](../rua/articulation/__init__.py))** — Localizes handles from RGB-D geometry/colour without URDF joint metadata, probes to collect initial displacement samples, fits a 1-DoF prismatic or revolute screw axis online via [`ScrewAxisIdentifier`](../rua/articulation/screw_id.py), and tracks the tangent manifold compliantly while damping transverse residual load and caching the discovered axis for signed closing strokes.
 3. **M3 · Tight-Clearance Compliant Mating (`mate` · [`rua/mating/`](../rua/mating/__init__.py))** — Fits the socket rim plane and opening from noisy RGB-D (`estimate_socket_entry_from_cloud`), performs guarded axial touchdown to measure the physical contact plane, searches via an Archimedean spiral ([`SpiralSearchPolicy`](../rua/mating/spiral_search.py)) with gentle inter-point lift and progressive preload, and seats compliantly with lateral residual relaxation and 3 mm wedge backoff recovery.
 4. **M4 · Non-Prehensile Manipulation & Tool Composition (`push_object`, `upright_object`, `use_tool`, `trace_surface` · [`rua/nonprehensile/`](../rua/nonprehensile/__init__.py))** — Closed-loop visual-servoing planar pushing and pulling for ungraspable/large objects, extrinsic uprighting of fallen bars (`upright.py`), compliant surface tracing, and SE(3) virtual tool-tip frame composition ([`ToolFrameAdapter`](../rua/nonprehensile/tool_frame.py)) so held tools share the same kinematic/pushing abstractions.
+5. **M5 · Dual-Arm Bimanual Coordination ([`rua/bimanual/`](../rua/bimanual/__init__.py))** — [`BimanualCoordinator`](../rua/bimanual/coordinator.py) pairs two zero-privilege arms across [`DualArmCollisionChecker`](../rua/bimanual/collision.py) (exact capsule-pair clearance between moving links + held objects) and executes three coordinated primitives: **re-grasp handoff** with verified shared-hold substeps, **coupled rigid-bar dual-carry** with synchronized SE(3) relative pose maintenance and corner-clearance verification, and **stabilized bimanual mating** where Arm A anchors a loose housing corner with calibrated preload while Arm B runs compliant spiral search.
+6. **Closed-Loop Multi-Turn Agentic Runtime ([`rua/agentic.py`](../rua/agentic.py))** — [`AgenticSession`](../rua/agentic.py) wraps the two-clock `Session` with an explicit `observe -> plan -> execute -> verify -> replan` loop using structured, zero-privilege `summarize_scene()` JSON state diffs (never raw ground truth) so live LLMs detect unexpected obstacles (e.g., blocked target zones or surprise relocations) and generate corrective multi-turn DSL programs.
+7. **Open-Vocabulary VFM Grounding ([`rua/perception/vfm.py`](../rua/perception/vfm.py))** — [`OpenVocabGrounder`](../rua/perception/vfm.py) pairs 3D point-cloud clustering and relational geometry with optional zero-shot Vision-Language scoring (CLIP / SigLIP / OpenCLIP via `transformers` on multi-view crops) while transparently falling back to deterministic geometry whenever VFM weights are absent.
+8. **Offline Studio Receipt Inspector ([`rua/studio.py`](../rua/studio.py))** — `rua studio <receipts/> --export report.html` generates a zero-dependency, self-contained HTML5 dashboard that verifies canonical SHA-256 digests client-side, renders interactive 3D/top-down trajectories, compares multi-turn agentic diffs, and inspects G1–G11 receipts completely offline.
 
 ## Bounded programs and live amendments
 

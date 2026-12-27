@@ -251,7 +251,7 @@ def _measure_two_jaw(
     p1 = np.stack([last[k].mean(axis=0) for k in keys], axis=0)
     delta = p1 - p0
 
-    best: tuple[float, Any, Any, np.ndarray, np.ndarray, int] | None = None
+    best: tuple[float, Any, Any, np.ndarray, np.ndarray] | None = None
     for i, j in itertools.combinations(range(len(keys)), 2):
         ki, kj = keys[i], keys[j]
         if isinstance(ki, tuple) and isinstance(kj, tuple) and ki[0] == kj[0]:
@@ -263,6 +263,8 @@ def _measure_two_jaw(
         axis = motion / length
         v0 = p0[j] - p0[i]
         v1 = p1[j] - p1[i]
+        # Orient the pair at its wider endpoint. In an unloaded calibration
+        # sweep the pads can cross at the closed end of travel.
         sign = 1 if float(np.dot(v1 + v0, axis)) >= 0.0 else -1
         jaw = axis * sign
         full = v1 if sign == 1 else v0
@@ -288,15 +290,12 @@ def _measure_two_jaw(
             - 0.16 * sum(sizes)
         )
         if best is None or score > best[0]:
-            best = (score, ki, kj, jaw, z / reach, sign)
+            best = (score, ki, kj, jaw, z / reach)
 
     if best is None:
         raise ValueError("could not find a pair of opposing moving surfaces")
 
-    _, left, right, jaw, forward, sign = best
-    # Ensure left is on the -jaw side and right is on the +jaw side.
-    if float(np.dot(first[right].mean(0) - first[left].mean(0), jaw)) < 0.0:
-        left, right = right, left
+    _, left, right, jaw, forward = best
 
     fixed = [
         k
@@ -310,16 +309,16 @@ def _measure_two_jaw(
         mid_i = len(traj) // 2
         chord = traj[-1] - traj[0]
         chord_n = float(np.linalg.norm(chord))
-        if chord_n > 1e-6:
-            tangent = normalize(np.gradient(traj, axis=0)[mid_i])
-            if abs(float(np.dot(tangent, chord / chord_n))) < 0.995:
-                pivot = normalize(np.cross(traj[mid_i] - traj[0], chord))
-                jaw_cand = tangent * (1.0 if float(np.dot(tangent, jaw)) >= 0 else -1.0)
-                fwd_cand = _orthogonal_unit(np.cross(jaw_cand, pivot), jaw_cand)
-                if float(np.dot(fwd_cand, first[fixed[0]].mean(0))) < 0.0:
-                    fwd_cand = -fwd_cand
-                jaw = jaw_cand
-                forward = fwd_cand
+        # On an evenly sampled arc the middle tangent is parallel to the
+        # chord. Use the midpoint's displacement from the chord to recover
+        # the hinge plane, even when the wrist origin is offset sideways.
+        normal = np.cross(traj[mid_i] - traj[0], chord)
+        if chord_n > 1e-6 and np.linalg.norm(normal) > 0.05 * chord_n**2:
+            tangent = _safe_normalize(traj[mid_i + 1] - traj[mid_i - 1], jaw)
+            jaw = tangent if tangent @ jaw >= 0 else -tangent
+            forward = normalize(np.cross(jaw, normal))
+            if forward @ first[fixed[0]].mean(0) < 0.0:
+                forward = -forward
 
     forward = normalize(forward)
     jaw = _orthogonal_unit(jaw, forward)
@@ -379,21 +378,26 @@ def _measure_two_jaw(
     has_prismatic = any(t == "prismatic" for t in joint_types)
     has_revolute = any(t in ("revolute", "continuous") for t in joint_types)
     if has_revolute and not has_prismatic:
-        # Check whether the distal patch actually rotates or sweeps a curved arc
-        # (distinguishes true hinge claws from 4-bar parallel linkages).
+        # Four-bar linkages translate parallel pads along arcs. Prefer measured
+        # pad rotation and use curvature only when orientation is unobservable.
         rot_angle_max = 0.0
         arc_ratio_max = 0.0
         for key in (left, right):
             if key in fixed:
                 continue
             pts0 = first[key] - first[key].mean(axis=0, keepdims=True)
-            pts1 = last[key] - last[key].mean(axis=0, keepdims=True)
-            if len(pts0) >= 3 and pts0.shape == pts1.shape:
-                H = pts1.T @ pts0
-                u, _, vt = np.linalg.svd(H)
+            for sample in sweep_samples[1:]:
+                pts = sample[key]
+                if len(pts) < 3 or pts.shape != pts0.shape:
+                    break
+                u, singular, vt = np.linalg.svd((pts - pts.mean(0)).T @ pts0)
+                if singular[1] <= 1e-10 * singular[0]:
+                    break  # Collinear samples leave one rotation unconstrained.
                 R_rel = u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt
                 tr = float(np.clip((np.trace(R_rel) - 1.0) * 0.5, -1.0, 1.0))
                 rot_angle_max = max(rot_angle_max, float(np.arccos(tr)))
+            else:
+                continue
             traj = np.stack([s[key].mean(axis=0) for s in sweep_samples], axis=0)
             chord = traj[-1] - traj[0]
             cn = float(np.linalg.norm(chord))

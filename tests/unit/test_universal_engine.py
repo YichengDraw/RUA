@@ -10,12 +10,13 @@ import numpy as np
 import pytest
 
 from rua import Session, UniversalManipulationEngine, compile_pipeline
-from rua.hal import RobotCapabilities, RobotObservation
+from rua.hal import CameraFrame, RobotCapabilities, RobotObservation
 from rua.perception import ScenePerceiver
 from rua.primitives.manipulation import ManipulationRuntime, manipulation_registry
 from rua.program import ProgramError
 from rua.providers import MockProvider
 from rua.types import (
+    GraspCandidate,
     HandSpec,
     JointSpec,
     LinkCapsule,
@@ -24,6 +25,7 @@ from rua.types import (
     RobotMorphology,
     SceneSnapshot,
     Transform,
+    rodrigues,
 )
 
 X, Y, Z = np.eye(3)
@@ -281,7 +283,10 @@ def test_vertical_pinch_clears_local_rim_before_moving_sideways(monkeypatch):
 
 
 @pytest.mark.parametrize("tilted", [False, True])
-def test_center_pinch_uses_tray_height_and_leans_away_from_roof(monkeypatch, tilted):
+@pytest.mark.parametrize("start_gap,expected_margin", [(0.00637, 0.004), (0.003, 0.0029)])
+def test_center_pinch_uses_tray_height_and_leans_away_from_roof(
+    monkeypatch, tilted, start_gap, expected_margin,
+):
     stage = Stage()
     peg = box("peg", PEG + 0.07 * Z, [0.028, 0.028, 0.08], "red")
     lip = box("lip", peg.centroid - 0.06 * X, [0.006, 0.02, 0.04])
@@ -290,6 +295,16 @@ def test_center_pinch_uses_tray_height_and_leans_away_from_roof(monkeypatch, til
     runtime.ctx.scene = snapshot(peg, lip, roof)
     runtime.ctx.grasp_synthesizer = lambda obj: []
     solve = runtime._solve
+    planner = runtime.ctx.planner
+    clearance, plan_path = planner.state_clearance, planner.plan
+    requested = []
+
+    def drawer_clearance(q, **kwargs):
+        return start_gap if np.array_equal(q, stage.q[:6]) else clearance(q, **kwargs)
+
+    def drawer_transit(start, goal, *, min_clearance_m, **kwargs):
+        requested.append(min_clearance_m)
+        return plan_path(start, goal, min_clearance_m=min_clearance_m, **kwargs)
 
     def solve_in_drawer(pose, seed, **kwargs):
         if tilted and pose.R[2, 2] < -0.999:
@@ -297,10 +312,13 @@ def test_center_pinch_uses_tray_height_and_leans_away_from_roof(monkeypatch, til
         return solve(pose, seed, **kwargs)
 
     monkeypatch.setattr(runtime, "_solve", solve_in_drawer)
+    monkeypatch.setattr(planner, "state_clearance", drawer_clearance)
+    monkeypatch.setattr(planner, "plan", drawer_transit)
     plan = runtime.plan_grasp_sequence(
         stage.observe(), stage, object_id="red", approach_tilt_deg=0.,
         squeeze_m=0.003, lift_m=0.10, speed=0.5, retries=1,
     )
+    assert requested and all(m == pytest.approx(expected_margin) for m in requested)
     grasp = runtime.ctx.active_grasp
     np.testing.assert_allclose(grasp.pose.p, peg.centroid, atol=1e-6)
     assert lip.bbox_max[2] < grasp.pregrasp_pose.p[2] < roof.bbox_min[2]
@@ -398,6 +416,131 @@ def test_compile_repair_open_grasp_mate_close_on_live_clock():
     assert mating["wedge_recoveries"] == 1 and stage.unloaded
     assert mating["depth_mm"] == pytest.approx(32, abs=0.2)
     assert stage.depth == pytest.approx(0.032, abs=0.0002) and stage.held is None
+
+
+def _clipped_rim(obj):
+    pts = obj.points[obj.points[:, 0] <= obj.centroid[0] - .012]
+    return replace(obj, object_id="obj_1", points=pts, normals=np.zeros_like(pts),
+                   bbox_min=pts.min(0), bbox_max=pts.max(0), centroid=pts.mean(0))
+
+
+def test_workshop_uses_intact_rim_after_opening_but_live_peg_and_handle():
+    stage = DrawerAndSocket()
+    stage.morphology = replace(stage.morphology, metadata={"tendon_driven": True})
+    handle, peg, rim = stage.scene(.18).objects
+    clipped = _clipped_rim(rim)
+    assert .030 < rim.centroid[0] - clipped.centroid[0] < .040
+    # The exposed peg takes the old socket's cluster ID.
+    first = snapshot(stage.scene().by_id("handle"), replace(rim, object_id="obj_0"))
+    second = snapshot(handle, replace(peg, object_id="obj_0"), clipped)
+    runtime = engine_for(stage, first, second).runtime
+    run_session(stage, runtime, [PROGRAM])
+    mate, = [op for op in runtime.history if op["op"] == "mate"]
+    assert mate["success"] and mate["rim_reused"] and mate["rim_points"] == len(rim.points)
+    assert mate["close_width_m"] == stage.morphology.hand.min_aperture_m
+    assert stage.depth == pytest.approx(.032, abs=.0002)
+    assert stage.handle[0] == pytest.approx(.58, abs=.001)
+    assert runtime.ctx.scene.by_id("obj_1") is clipped
+    assert runtime.ctx.scene.by_id("obj_0").color_name == "red"
+
+
+@pytest.mark.parametrize("change", ["shift", "higher", "far", "grasp", "handle", "reset"])
+def test_sense_rejects_stale_fixture_geometry(change):
+    stage = Stage()
+    rim = box("fixture", RIM - .025 * Z, [.056, .056, .05], "gray") if change == "grasp" else socket()
+    clipped = _clipped_rim(rim)
+    if change == "handle":
+        rim = replace(rim, label="handle")
+    if change == "far":
+        # A small patch in the far corner is inside the old box, but its
+        # centroid is more than 40 mm away and the association is ambiguous.
+        clipped = box("obj_1", RIM - .042 * (X + Y) - .025 * Z, [.016, .016, .05], "gray")
+    if change in ("shift", "higher"):
+        offset = .012 * Y if change == "shift" else .018 * Z
+        clipped = replace(clipped, points=clipped.points + offset, centroid=clipped.centroid + offset,
+                          bbox_min=clipped.bbox_min + offset, bbox_max=clipped.bbox_max + offset)
+    runtime = engine_for(stage, snapshot(rim), snapshot(clipped)).runtime
+    runtime.sense(replace(stage.observe(), timestamp_ns=1), stage, mode=2, voxel_mm=15)
+    if change == "grasp":
+        runtime.plan_grasp_sequence(
+            stage.observe(), stage, object_id=rim.object_id, approach_tilt_deg=0.,
+            squeeze_m=.003, lift_m=.1, speed=.5, retries=0,
+        )
+        runtime.ctx.active_grasp = None
+    obs = replace(stage.observe(), timestamp_ns=0 if change == "reset" else 2)
+    runtime.sense(obs, stage, mode=2, voxel_mm=15)
+    assert runtime._socket_views.get(clipped.object_id, clipped) is clipped
+
+
+@pytest.mark.parametrize("tendon,fault,release", [
+    (False, None, True), (True, None, True), (True, None, False),
+    (True, "collapse", True), (True, "spread", True),
+    (True, "upward", True), (True, "tipped", True),
+])
+def test_direct_mating_checks_held_shaft_before_release(tendon, fault, release):
+    stage = Stage()
+    hand = replace(stage.morphology.hand, min_aperture_m=.00003)
+    stage.morphology = replace(stage.morphology, hand=hand, metadata={"tendon_driven": tendon})
+    stage.q[-1] = .028
+    peg = box("peg", PEG, [.028, .028, .080], "red")
+    # A partial surface shifts the perceived centroid. A noisy fitted normal
+    # also projects 11.3 mm of the 40 mm tip offset onto the horizontal plane.
+    peg = replace(peg, centroid=peg.centroid + .0113 * X)
+    rim = socket()
+    slope = .0113 / .040
+    yaw = np.deg2rad(10.)
+    pts = RIM + (rim.points - RIM) @ rodrigues(Z, yaw).T
+    pts[:, 2] += (pts[:, 0] - RIM[0]) * slope / np.sqrt(1 - slope**2)
+    rim = replace(rim, points=pts, bbox_min=pts.min(0), bbox_max=pts.max(0))
+    visible = box("obj_2", RIM + (.040 if fault == "upward" else .007) * Z,
+                  [.080, .028, .028] if fault == "tipped" else [.028, .028, .080], "red")
+    visible = replace(visible, points=np.repeat(visible.points, 3, axis=0))
+    runtime = engine_for(stage, snapshot(visible)).runtime
+    runtime.ctx.scene = snapshot(peg, rim)
+    rot = np.diag([1., -1., -1.])
+    runtime.ctx.active_grasp = GraspCandidate(
+        Transform(PEG, rot), Transform(PEG + .08 * Z, rot), .05, .014,
+        1., 1., 1., 1., "top_pinch", object_id=peg.object_id,
+    )
+    policy = manipulation_registry(runtime).bind("mate", stage, {"release": int(release)})
+    frame = CameraFrame("overhead", None, np.ones((1, 1), np.float32), None, None)
+    phases = []
+
+    def run():
+        for _ in range(120):
+            obs = (replace(stage.observe(), cameras=(frame,)) if release
+                   else replace(stage.observe(), gripper_width_m=None))
+            out = policy.step(obs, {"symbols": {"socket_id": "socket"}})
+            phase = runtime.ctx.phase
+            phases.append(phase)
+            if phase in ("prealign", "touchdown", "seat"):
+                assert out.action[-1] == pytest.approx(hand.min_aperture_m if tendon else .014)
+            if phase == "touchdown":
+                np.testing.assert_allclose(out.action[:2], RIM[:2], atol=.0005)
+                assert out.action[3] == pytest.approx(yaw, abs=.002)
+            stage.step(out.action)
+            stage.q[-1] = max(.028, stage.q[-1])
+            if phase == "touchdown" and stage.q[2] < .080:
+                if fault == "collapse":
+                    stage.q[-1] = .014
+                elif fault == "spread":
+                    stage.q[-1] = .032
+            if out.done:
+                return
+        pytest.fail("mating did not terminate")
+
+    if fault:
+        with pytest.raises(RuntimeError, match="slip"):
+            run()
+        assert "release" not in phases and not runtime.history[-1]["success"]
+    else:
+        run()
+        assert ("release" in phases) == release and runtime.history[-1]["success"]
+        assert runtime.history[-1]["depth_mm"] >= 31
+        if not release:
+            assert runtime.ctx.active_grasp.close_width_m == hand.min_aperture_m
+            assert stage.actions[-1][-1] == pytest.approx(hand.min_aperture_m)
+    assert not runtime.history[-1]["touchdown"]
 
 
 def test_engine_uses_protruding_handle_and_reverses_without_probing():

@@ -1,19 +1,22 @@
 """Analytical contact tests. Only the test fixture knows the socket geometry."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from scipy.spatial import Voronoi, cKDTree
 
-from rua.hal import RobotCapabilities, RobotObservation
+from rua.hal import CameraFrame, RobotCapabilities, RobotObservation
 from rua.mating import (
     CompliantMatingController,
     ContactMonitor,
+    SocketEntryPose,
     SpiralSearchPolicy,
     chamfer_tilt_rotation,
     estimate_socket_entry_from_cloud,
     orthonormal_basis,
+    refine_socket_entry_from_hand_camera,
 )
 from rua.morphology.kinematics import KinematicChain
 from rua.types import HandSpec, JointSpec, RobotMorphology, Transform
@@ -186,6 +189,164 @@ def test_sparse_rim_with_partial_floor_or_incomplete_contrast(partial):
     estimated, axis = estimate_socket_entry_from_cloud(points)
     assert np.linalg.norm(estimated - np.r_[center, 0]) < 0.0025
     np.testing.assert_array_equal(axis, [0, 0, -1])
+
+
+def hand_frame(entry, axis, cue, *, wrist=None):
+    """One millimetre per pixel on a face 40 mm ahead of the entry TCP."""
+    u, v, n = orthonormal_basis(axis)
+    camera = Transform(entry - 0.080 * n, np.column_stack((u, v, n)))
+    if wrist is not None:
+        camera = wrist.inv() @ camera
+    K = np.array([[120., 0., 80.], [0., 120., 64.], [0., 0., 1.]])
+    y, x = np.mgrid[-64:65, -80:81]
+    depth = np.full(x.shape, 0.120)
+    rgb = np.full((*x.shape, 3), [240, 150, 65], dtype=np.uint8)
+    if cue in ("recess", "void"):
+        cavity = (abs(x - 9) <= 12) & (abs(y - 18) <= 12)
+        depth[cavity] = 0.150 if cue == "recess" else 0.
+    if cue in ("slots", "one_slot"):
+        # Different areas must not bias the midpoint toward one blade.
+        rgb[(abs(x + 53) <= 1) & (abs(y + 3) <= 5)] = 15
+        if cue == "slots":
+            rgb[(abs(x + 39) <= 1) & (abs(y + 3) <= 3)] = 15
+    # A dark finger in front of the rim and missing background at the edge.
+    depth[22:39, 72:110] = 0.085
+    rgb[22:39, 72:110] = 5
+    depth[:, 137:] = 0.
+    depth += (depth > 0) * np.random.default_rng(8).normal(0, 0.0007, x.shape)
+    return CameraFrame("hand_camera", rgb, depth.astype(np.float32), K, camera.as_matrix(),
+                       frame="world" if wrist is None else "wrist")
+
+
+@pytest.mark.parametrize("cue", ["recess", "void", "slots"])
+def test_hand_camera_refines_at_the_mouth_and_keeps_axial_grasp_offset(cue):
+    entry = np.array([0.14, -0.23, 0.08])
+    axis = np.array([1., 0., 0.]) if cue == "slots" else np.array([0., 1., 0.])
+    u, v, n = orthonormal_basis(axis)
+    wrist = Transform([0.08, 0.04, 0.27], np.column_stack((v, n, u)))
+    frame = hand_frame(entry, axis, cue, wrist=wrist)
+    target = refine_socket_entry_from_hand_camera(frame, entry, axis, wrist_pose=wrist)
+    du, dv = (-0.046, -0.003) if cue == "slots" else (0.009, 0.018)
+    np.testing.assert_allclose(target, entry + du * u + dv * v, atol=0.0004)
+    assert abs((target - entry) @ n) < 1e-10
+
+
+@pytest.mark.parametrize("cue", ["blank", "one_slot"])
+def test_hand_camera_rejects_foreground_edge_and_incomplete_pair(cue):
+    entry, axis = np.zeros(3), np.array([1., 0., 0.])
+    frame = hand_frame(entry, axis, cue)
+    assert refine_socket_entry_from_hand_camera(frame, entry, axis) is None
+    assert refine_socket_entry_from_hand_camera(replace(frame, intrinsics=None), entry, axis) is None
+
+
+def test_finger_blocking_half_a_recess_is_not_an_off_center_hole():
+    entry, axis = np.zeros(3), np.array([1., 0., 0.])
+    frame = hand_frame(entry, axis, "recess")
+    depth = frame.depth_m.copy()
+    depth[70:95, 77:89] = 0.085
+    assert refine_socket_entry_from_hand_camera(replace(frame, depth_m=depth), entry, axis) is None
+
+
+@pytest.mark.parametrize("axial,gap,missing", [
+    (0.152, 7, False), (0.215, 2, False), (0.152, 2, True),
+])
+def test_wrist_finds_offset_bore_with_nearer_shaft_and_broken_rim(axial, gap, missing):
+    # 2 mm per pixel on the box face. The shaft connects the bore to the
+    # exterior, and the much closer flat tool tip competes with the box.
+    y, x = np.mgrid[-64:64, -64:64]
+    depth = np.zeros(x.shape, dtype=np.float32)
+    face = (abs(x + 24) <= 15) & (abs(y - 38) <= 15)
+    depth[face] = 0.250 + np.random.default_rng(16).normal(0, 0.0009, face.sum())
+    bore = (abs(x + 22) <= 3) & (abs(y - 42) <= 3)
+    depth[bore] = 0.270
+    shaft = (x >= -22 - gap // 2) & (x < -22 - gap // 2 + gap) & (y >= 46)
+    depth[(abs(x) <= 10) & (abs(y) <= 9)] = 0.250 - axial + 0.030
+    depth[shaft] = 0. if missing else 0.250 - axial + 0.030
+    K = np.array([[125., 0., 64.], [0., 125., 64.], [0., 0., 1.]])
+    u, v, n = orthonormal_basis(np.array([0., 1., 0.]))
+    camera = Transform((axial - 0.250) * n, np.column_stack((u, v, n)))
+    frame = CameraFrame("hand_camera", None, depth, K, camera.as_matrix())
+    refined = refine_socket_entry_from_hand_camera(frame, np.zeros(3), n, paired_slots=False)
+    np.testing.assert_allclose(refined, -0.044 * u + 0.084 * v, atol=0.0006)
+
+
+@pytest.mark.parametrize("slots", [0, 1, 2])
+def test_wrist_uses_blade_midpoint_or_visible_face_when_blurred(slots):
+    y, x = np.mgrid[-64:64, -64:64]
+    depth = np.zeros(x.shape, dtype=np.float32)
+    rgb = np.full((*x.shape, 3), 200, np.uint8)
+    face = (abs(x + 3) <= 9) & (abs(y + 21) <= 6)
+    depth[face] = 0.140
+    # A noisy row remains on the face. Two low-contrast, pixel-wide slots
+    # have a midpoint displaced from the visible face centre.
+    depth[face & (y == -19)] += 0.006
+    for col in (-4, 2)[:slots]:
+        rgb[(x == col) & (abs(y + 21) <= 2)] = 120
+    depth[(abs(x - 2) <= 2) & (y > -19) & (y < -10)] = 0.095
+    K = np.array([[70., 0., 64.], [0., 70., 64.], [0., 0., 1.]])
+    u, v, n = orthonormal_basis(np.array([1., 0., 0.]))
+    camera = Transform(-0.080 * n, np.column_stack((u, v, n)))
+    frame = CameraFrame("hand_camera", rgb, depth, K, camera.as_matrix())
+    refined = refine_socket_entry_from_hand_camera(frame, np.zeros(3), n, paired_slots=True)
+    du = -0.002 if slots == 2 else -0.006
+    np.testing.assert_allclose(refined, du * u - 0.042 * v, atol=0.0005)
+
+
+@pytest.mark.parametrize("slots", [True, False])
+def test_side_socket_ignores_bright_table_and_lower_stand(slots):
+    entry = np.array([0., 0., 0.105])
+    u, v, n = orthonormal_basis(np.array([1., 0., 0.]))
+    camera = Transform(entry - 0.080 * n, np.column_stack((u, v, n)))
+    K = np.array([[160., 0., 110.], [0., 160., 125.], [0., 0., 1.]])
+    y, x = np.mgrid[-125:56, -110:111]
+    # 1 mm per pixel at the face. Downward rays meet the white table at Z=0.
+    depth = np.zeros(x.shape, np.float32)
+    depth[y < 0] = 0.160 * 105 / -y[y < 0]
+    stand = (abs(x) <= 55) & (y >= -105) & (y <= -45)
+    # Offset the face from the slots so falling back to its centre is observable.
+    cx, cy = (53, 7) if slots else (45, 0)
+    face = (abs(x - cx) <= 26) & (abs(y - cy) <= 21)
+    depth[stand | face] = 0.160
+    rgb = np.full((*x.shape, 3), 240, np.uint8)
+    if slots:
+        rgb[(abs(abs(x - 45) - 7) <= 1) & (abs(y) <= 5)] = 15
+    frame = CameraFrame("hand_camera", rgb, depth, K, camera.as_matrix())
+    refined = refine_socket_entry_from_hand_camera(frame, entry, n, paired_slots=True)
+    assert refined is not None
+    assert abs(refined[1] - 0.045) < 0.003
+    assert abs(refined[2] - entry[2]) < 0.001
+
+
+@pytest.mark.parametrize("row,expected_z", [(7, -0.014), (-19, 0.035)])
+def test_wrist_finds_distant_side_bore_past_nearby_shaft(row, expected_z):
+    entry = np.array([0.030, 0.038, 0.124])
+    u, v, n = orthonormal_basis(np.array([0., 1., 0.]))
+    camera = Transform(entry - 0.040 * n, np.column_stack((u, v, n)))
+    K = np.array([[150., 0., 64.], [0., 150., 64.], [0., 0., 1.]])
+    y, x = np.mgrid[-64:64, -64:64]
+    depth = np.zeros(x.shape, np.float32)
+    # 2 mm per pixel at the mouth. Image down is world -Z. A +38 mm
+    # opening is visible inside the search window but clipped to +35 mm.
+    depth[(abs(x - 42) <= 15) & (abs(y - row) <= 15)] = 0.300
+    depth[(abs(x - 42) <= 2) & (abs(y - row) <= 2)] = 0.330
+    depth[(abs(x) <= 12) & (abs(y) <= 12)] = 0.071
+    frame = CameraFrame("hand_camera", None, depth, K, camera.as_matrix())
+    refined = refine_socket_entry_from_hand_camera(frame, entry, n, paired_slots=False)
+    assert refined is not None
+    assert np.linalg.norm(refined - (entry + [0.084, 0., expected_z])) < 0.002
+    assert abs(refined[2] - entry[2]) <= 0.035 + 1e-10
+
+
+def test_only_paired_socket_can_use_a_blank_face_and_correction_is_clipped():
+    u, v, n = orthonormal_basis(np.array([1., 0., 0.]))
+    camera = Transform(0.104 * (u - v) - 0.080 * n, np.column_stack((u, v, n)))
+    K = np.array([[120., 0., 8.], [0., 120., 8.], [0., 0., 1.]])
+    depth = np.zeros((17, 17), np.float32)
+    depth[4:13, 4:13] = 0.120
+    frame = CameraFrame("hand_camera", None, depth, K, camera.as_matrix())
+    assert refine_socket_entry_from_hand_camera(frame, np.zeros(3), n, paired_slots=False) is None
+    corrected = refine_socket_entry_from_hand_camera(frame, np.zeros(3), n, paired_slots=True)
+    np.testing.assert_allclose(corrected, 0.100 * (u - v))
 
 
 class MockHAL:
@@ -397,6 +558,114 @@ class HeldPeg(MockHAL):
         z = self.arm[2]
         command[z] = self.q[z] + self.response * (action[z] - self.q[z])
         return super().step(command, mode=mode)
+
+
+class TendonPeg(HeldPeg):
+    """Width samples starting at the first loaded stroke."""
+
+    def __init__(self, spreads, *, start_depth=0., max_gap=0.080):
+        super().__init__(dx=0.005, effort=False)
+        self.morphology = replace(
+            self.morphology, hand=replace(self.morphology.hand, max_aperture_m=max_gap),
+            metadata={"tendon_driven": True},
+        )
+        self.spreads = iter(spreads)
+        self.start_depth = start_depth
+        self.samples = 0
+
+    def step(self, action, *, mode="joint_pos"):
+        obs = super().step(action, mode=mode)
+        if not self.released and (self.samples or (action[self.arm[:3]] - self.surface) @ self.n
+                                  > self.start_depth):
+            self.samples += 1
+            return replace(obs, gripper_width_m=obs.gripper_width_m + next(self.spreads, 0.))
+        return obs
+
+
+def test_tendon_rim_flex_recovers_and_resets_consecutive_spread_count():
+    hal = TendonPeg([0.0015, 0.0025] + [0.003] * 3 + [0.] + [0.005] * 3)
+    trace = hal.execute(max_steps=380)
+    assert trace.success and hal.released and trace.touchdown_detected
+    assert trace.spiral_points_searched > 1 and hal.samples > 9
+    assert trace.insertion_depth_m == pytest.approx(0.032, abs=0.0001)
+
+
+@pytest.mark.parametrize("spread,max_gap,ticks", [
+    (0.0051, 0.080, 1), (0.005, 0.023, 1), (0.003, 0.080, 4),
+])
+def test_tendon_rejects_excessive_or_persistent_spread(spread, max_gap, ticks):
+    hal = TendonPeg([spread] * 6, max_gap=max_gap)
+    trace = hal.execute()
+    assert trace.reason == "jaw_spread" and not hal.released
+    assert hal.samples == ticks
+
+
+@pytest.mark.parametrize("start_depth", [0.001, 0.010, 0.031])
+def test_tendon_flex_just_before_drop_or_during_seating_stops_release(start_depth):
+    hal = TendonPeg([0.004], start_depth=start_depth)
+    hal.hole = hal.surface.copy()
+    trace = hal.execute()
+    assert not trace.success and trace.reason == "slip_off_rim" and not hal.released
+    # In the first case the fingers already closed again by capture.
+    assert hal.samples == (2 if start_depth == 0.001 else 1)
+
+
+def test_tendon_flex_on_first_spiral_drop_cannot_be_hidden_by_reclosing():
+    class RimSlip(TendonPeg):
+        def step(self, action, *, mode="joint_pos"):
+            probing = self.captured_at is None
+            obs = super().step(action, mode=mode)
+            if probing and self.captured_at is not None:
+                self.flex_tick = len(self.history)
+                return replace(obs, gripper_width_m=obs.gripper_width_m + 0.004)
+            return obs
+
+    hal = RimSlip([])
+    trace = hal.execute(search_radius_m=0.010)
+    assert trace.touchdown_detected and trace.spiral_points_searched > 1
+    assert hal.flex_tick < trace.steps and trace.reason == "slip_off_rim"
+    assert not trace.success and not hal.released
+
+
+def test_tendon_flex_on_the_final_unloaded_hold_stops_release():
+    class UnstableGrip(TendonPeg):
+        def step(self, action, *, mode="joint_pos"):
+            prev = self.q[self.arm[:3]]
+            obs = super().step(action, mode=mode)
+            if (prev - self.surface) @ self.n >= 0.031:
+                return replace(obs, gripper_width_m=obs.gripper_width_m + 0.004)
+            return obs
+
+    hal = UnstableGrip([])
+    trace = hal.execute()
+    assert not trace.success and trace.reason == "slip_off_rim" and not hal.released
+
+
+@pytest.mark.parametrize("height,valid", [(0.015, True), (0.016, False)])
+def test_only_contact_near_the_planned_rim_starts_a_search(height, valid):
+    hal = HeldPeg(dx=0.005)
+    hal.entry = Transform(hal.surface + height * hal.n, hal.entry.R)
+    trace = hal.execute()
+    assert trace.touchdown_detected == trace.success == hal.released == valid
+    if not valid:
+        assert trace.reason == "missed_socket" and trace.spiral_points_searched == 0
+
+
+@pytest.mark.parametrize("dx,when,reason", [
+    (0., 0.005, "missed_socket"), (0., 0.020, "missed_socket"), (0.005, 0.020, "slip_off_rim"),
+])
+def test_lateral_escape_does_not_count_as_seating(dx, when, reason):
+    class EscapingPeg(HeldPeg):
+        def step(self, action, *, mode="joint_pos"):
+            super().step(action, mode=mode)
+            if (self.q[self.arm[:3]] - self.surface) @ self.n >= when:
+                self.q[self.arm[0]] += 0.010 if dx == 0 else 0.012
+            return self.observe()
+
+    hal = EscapingPeg(dx=dx)
+    trace = hal.execute()
+    assert trace.touchdown_detected == (dx != 0)
+    assert not trace.success and trace.reason == reason and not hal.released
 
 
 @pytest.mark.parametrize("response", [1.0, 0.45])
@@ -646,6 +915,126 @@ def test_side_insertion_and_axial_retreat():
     assert np.linalg.norm(trace.engagement_offset_m - [-0.005, 0.006]) <= hal.clearance
     history = np.array(hal.history)[:, :3]
     np.testing.assert_allclose(history[-1] - history[hal.release_tick], -0.060 * hal.n, atol=2e-5)
+
+
+def test_loaded_side_search_probes_every_blocked_point_once_without_lifting():
+    hal = HeldPeg(dx=0.020, side=True, effort=False)
+    trace = hal.execute(search_radius_m=0.006, max_steps=100)
+    path = np.array(list(SpiralSearchPolicy(0.006, 0.004)))
+    assert trace.reason == "search_exhausted" and trace.spiral_points_searched == len(path)
+    commands = np.asarray(hal.commands)[:, hal.arm[:3]] - hal.surface
+    np.testing.assert_allclose(commands[-len(path):, 1:], path, atol=2e-5)
+    assert np.all(commands[-len(path):, 0] > 0)
+    # Only the free-space approach takes 20 mm steps.
+    start = np.argmin(abs(commands[:, 0] + 0.045))
+    np.testing.assert_allclose(commands[start:start + 3, 0], [-0.045, -0.025, -0.006], atol=2e-5)
+
+
+@pytest.mark.parametrize("axis,radius", [((0., 0., -1.), 0.010), ((0., 1., 0.), 0.015)])
+def test_g6_records_and_applies_its_search_radius(axis, radius):
+    from benchmarks.gauntlet6_mating import _mate
+
+    row = {"method": "rua_compliant_spiral"}
+    engine = SimpleNamespace(mate=lambda *args, **options: options)
+    options = _mate(engine, row, 100, axis=axis)
+    assert options["search_radius_m"] == row["search_radius_m"] == radius
+
+
+def test_side_transit_span_is_opt_in_and_only_applies_to_free_rotary_motion():
+    from benchmarks.gauntlet6_mating import SIDE_TRANSIT_STEP_RAD
+
+    for transit, first_step in [(None, 0.02), (SIDE_TRANSIT_STEP_RAD, 0.55)]:
+        hal = HeldPeg(side=True)
+        hal.q[hal.arm[:3]] = hal.surface - 0.045 * hal.n
+        hal.q[hal.arm[3]] = -0.4
+        target = hal.q[hal.arm]
+        target[3] = 0.4
+        rotation = hal.chain.forward_kinematics(target)[0].R
+        hal.entry = SocketEntryPose(hal.surface, rotation, hal.surface + 0.040 * hal.n,
+                                    transit_step_rad=transit)
+        trace = hal.execute(max_steps=100, release_after=False)
+        assert trace.success and not trace.touchdown_detected
+        assert hal.commands[0][hal.arm[3]] + 0.4 == pytest.approx(first_step, abs=2e-5)
+        travel = np.diff(np.array(hal.commands)[:, hal.arm[0]])
+        assert travel.max() <= 0.020 + 2e-5
+
+
+def test_side_correction_uses_at_most_two_measurements_at_standoff(monkeypatch):
+    hal = HeldPeg(dx=0.008, side=True)
+    obs = hal.observe
+    frame = hand_frame(hal.surface, hal.n, "recess")
+    hal.observe = lambda: replace(obs(), cameras=(frame,))
+    readings = []
+
+    def refine(frame, reference, axis, **kwargs):
+        readings.append(hal.q[hal.arm[:3]])
+        return reference + np.array([0., 0.004 * len(readings), 0.])
+
+    monkeypatch.setattr("rua.mating.controller.refine_socket_entry_from_hand_camera", refine)
+    trace = hal.execute(max_steps=81)
+    assert trace.success and not trace.touchdown_detected
+    np.testing.assert_allclose(readings, [hal.surface - 0.045 * hal.n,
+                                         hal.surface - 0.045 * hal.n + [0., 0.004, 0.]], atol=2e-5)
+
+
+@pytest.mark.parametrize("drop,step", [(0.0045, 0.0035), (0.005, 0.006)])
+def test_side_seating_speeds_up_at_five_mm_of_measured_capture(drop, step):
+    class SideDrop(HeldPeg):
+        def step(self, action, *, mode="joint_pos"):
+            probing = self.captured_at is None
+            super().step(action, mode=mode)
+            if probing and self.captured_at is not None:
+                self.q[self.arm[0]] = self.surface[0] + drop
+                self.capture_tick = len(self.history)
+            return self.observe()
+
+    hal = SideDrop(dx=0.005, side=True, floor=0.050)
+    trace = hal.execute(target_depth_m=0.045, max_steps=81)
+    assert trace.success and trace.touchdown_detected and hal.released
+    assert hal.commands[hal.capture_tick][hal.arm[0]] == pytest.approx(drop + step, abs=2e-5)
+    assert trace.steps + 19 <= 100
+
+
+@pytest.mark.parametrize("off_center", [False, True])
+@pytest.mark.parametrize("cue,dx,dy,depth,budget", [
+    ("slots", -0.046, -0.003, 0.016, 200),
+    ("recess", 0.009, 0.018, 0.105, 100),
+])
+def test_live_hand_camera_corrects_before_side_touchdown(cue, dx, dy, depth, budget, off_center):
+    class WristStage(HeldPeg):
+        def observe(self):
+            obs = super().observe()
+            if abs(self.q[self.arm[0]] + 0.045) < 0.0001:
+                return replace(obs, cameras=(self.frame,))
+            return obs
+
+    hal = WristStage(dx, dy, side=True, floor=depth + 0.005)
+    reference = hal.entry.p
+    if off_center:
+        from benchmarks.gauntlet6_mating import _SideMatingEngine
+
+        engine = _SideMatingEngine(hal, hal.morphology, paired_slots=cue == "slots")
+        assert engine.max_step_rad == pytest.approx(0.48)
+        reference = reference + np.array([0., 0.004, -0.003])
+        center = reference + 0.040 * hal.n
+        corners = np.indices((2, 2, 2)).reshape(3, -1).T - 0.5
+        points = reference + 0.010 * hal.n + corners * [0.060, 0.020, 0.020]
+        hal.entry = engine._insertion_pose(
+            center, hal.n, hal.entry, SimpleNamespace(points=points), target_depth_m=depth,
+        )
+        assert isinstance(hal.entry, SocketEntryPose)
+        assert hal.entry.transit_step_rad == pytest.approx(0.55)
+        np.testing.assert_allclose(hal.entry.p, hal.surface, atol=1e-6)
+    hal.frame = hand_frame(reference, hal.n, cue)
+    hal.clearance = 0.0005 if cue == "slots" else 0.0015
+    trace = hal.execute(max_steps=budget - 30, target_depth_m=depth)
+    assert trace.success and hal.released and trace.steps + 30 <= budget
+    assert not trace.touchdown_detected and trace.spiral_points_searched == 0
+    positions = np.array(hal.history)[:, hal.arm[:3]]
+    standoff = positions[abs(positions[:, 0] + 0.045) < 0.0001]
+    assert 2 <= len(standoff) <= 4
+    np.testing.assert_allclose(standoff[-1], hal.hole - 0.045 * hal.n, atol=0.0004)
+    assert trace.insertion_depth_m == pytest.approx(depth, abs=0.0001)
 
 
 @pytest.mark.parametrize("budget,depth,dx,pitch,clearance", [

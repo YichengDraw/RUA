@@ -11,8 +11,9 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterator, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
-from itertools import pairwise
+from itertools import chain, pairwise
 from time import monotonic_ns
 from typing import Any
 
@@ -66,10 +67,41 @@ _COLORS = frozenset({
 })
 
 
+def _query_colors(query: str) -> set[str]:
+    return set(re.findall(r"[a-z]+", query.lower().replace("grey", "gray"))) & _COLORS
+
+
 def _query_matches(query: str, obj: PerceivedObject) -> bool:
-    words = set(re.findall(r"[a-z]+", query.lower().replace("grey", "gray")))
-    colors = words & _COLORS
+    colors = _query_colors(query)
     return obj.confidence >= 0.5 and (not colors or obj.color_name in colors)
+
+
+def _retry_cluster(
+    scene: SceneSnapshot, query: str, previous: PerceivedObject, expected_xy: np.ndarray,
+) -> PerceivedObject | None:
+    """Match a partial view by its last measured hue, size and likely landing point."""
+    if _query_colors(query) != {previous.color_name}:
+        return None
+    # Removing the gray component preserves hue under changing illumination.
+    ref = previous.mean_rgb - np.mean(previous.mean_rgb)
+    chroma = np.linalg.norm(ref)
+    if chroma < 15:
+        return None
+    diameter = float(np.linalg.norm(previous.bbox_max - previous.bbox_min))
+    nearest, distance = None, 2 * diameter
+    for part in scene.objects:
+        if len(part.points) < 6 or part.label in ("obstacle", "container"):
+            continue
+        if np.linalg.norm(part.bbox_max - part.bbox_min) > 1.5 * diameter:
+            continue
+        tint = part.mean_rgb - np.mean(part.mean_rgb)
+        strength = np.linalg.norm(tint)
+        if strength < 15 or tint @ ref < math.cos(math.radians(20)) * chroma * strength:
+            continue
+        delta = np.linalg.norm(part.obb_center[:2] - expected_xy)
+        if delta < distance:
+            nearest, distance = part, delta
+    return nearest
 
 
 class _MotionBlocked(RuntimeError):
@@ -168,6 +200,8 @@ class UniversalGraspPlaceEngine:
         self._last_obs: RobotObservation | None = None
         self._last_cmd_arm: np.ndarray | None = None
         self._jaw_reversed: bool | None = None
+        self._approach_path: np.ndarray | None = None
+        self._preplace_q: np.ndarray | None = None
         self._step_limit: int | None = None
         self._first_action_ns: int | None = None
         self.last_trace: EpisodeTrace | None = None
@@ -226,33 +260,53 @@ class UniversalGraspPlaceEngine:
         if grip_width_m is not None:
             hand = self.morphology.hand
             jaw_idx = self.hal.capabilities.gripper_width_index
-            if jaw_idx is not None and 0 <= jaw_idx < len(full):
+            indices = hand.hand_joint_indices
+            samples = hand.aperture_samples_m
+            joints = self.morphology.metadata.get("hand_q_samples")
+            # A single encoder may be the physical hinge (radians), even
+            # when the HAL also reports a separate gap measurement (metres).
+            joint_channel = indices == (jaw_idx,) and (
+                hand.kind == "hinge_jaw" or (joints is not None and samples is not None)
+            )
+            if jaw_idx is not None and 0 <= jaw_idx < len(full) and not joint_channel:
                 full[jaw_idx] = float(
                     np.clip(grip_width_m, hand.min_aperture_m, hand.max_aperture_m)
                 )
-            elif len(hand.hand_joint_indices) > 0 and len(hand.open_ctrl) > 0:
+            elif indices and len(hand.open_ctrl):
                 if self._jaw_reversed is None:
                     self._jaw_reversed = self._check_jaw_direction(obs)
                 if self._jaw_reversed:
                     grip_width_m = hand.min_aperture_m + hand.max_aperture_m - grip_width_m
-                samples = hand.aperture_samples_m
-                joints = self.morphology.metadata.get("hand_q_samples")
                 if (joints is not None and samples is not None
-                        and len(hand.open_ctrl) != len(hand.hand_joint_indices)):
-                    # A tendon drive has a single actuator command but the
-                    # joint-position HAL needs both calibrated finger targets.
-                    order = np.argsort(samples)
-                    cmd = [np.interp(grip_width_m, samples[order], column)
-                           for column in np.asarray(joints)[order].T]
+                        and (joint_channel or len(hand.open_ctrl) != len(indices))):
+                    # Joint-position commands include the passive linkage.
+                    # Deduplicate repeated closed-zero samples (keeping full
+                    # closure at order[0]) so interpolation is continuous with
+                    # no step jump at zero aperture on 4-bar Robotiq hands.
+                    order = np.argsort(samples, kind="stable")
+                    s_sorted = np.asarray(samples)[order]
+                    cal_sorted = np.asarray(joints)[order]
+                    keep = np.r_[True, s_sorted[1:] > s_sorted[:-1] + 1e-9]
+                    s_uniq = s_sorted[keep]
+                    cal_uniq = cal_sorted[keep]
+                    if grip_width_m <= s_uniq[0]:
+                        cmd = cal_uniq[0]
+                    else:
+                        cmd = [np.interp(grip_width_m, s_uniq, column)
+                               for column in cal_uniq.T]
                 elif (hand.kind == "hinge_jaw" and samples is not None
                         and len(samples) > 1 and np.all(np.diff(samples) >= 0)):
                     # A hinged finger does not move linearly with aperture.
                     # Use its measured sweep between closed and open commands.
-                    fraction = np.interp(grip_width_m, samples, np.linspace(0., 1., len(samples)))
+                    fraction = 0. if grip_width_m <= samples[0] else np.interp(
+                        grip_width_m, samples, np.linspace(0., 1., len(samples))
+                    )
                     cmd = hand.closed_ctrl + fraction * (hand.open_ctrl - hand.closed_ctrl)
                 else:
                     cmd = hand.command_for_width(grip_width_m)
-                for idx, val in zip(hand.hand_joint_indices, cmd):
+                if len(cmd) != len(indices):
+                    indices = self.morphology.metadata.get("hand_channels", indices)
+                for idx, val in zip(indices, cmd):
                     if 0 <= idx < len(full):
                         full[idx] = float(val)
             elif len(full) > n_arm:
@@ -344,6 +398,8 @@ class UniversalGraspPlaceEngine:
                 phase=phase,
                 expected_width_m=None,
             )
+        elif self.enable_recovery and phase in ("idle", "approach"):
+            self.monitor.observe_free_effort(next_obs)
         return next_obs, event
 
     def calibrate_actuators(self, probe_amp: float = 0.04) -> ActuatorMap:
@@ -416,6 +472,7 @@ class UniversalGraspPlaceEngine:
         *,
         build_esdf: bool = True,
         exclude_object_id: str | None = None,
+        partial_view: bool = False,
     ) -> tuple[SceneSnapshot, float, float]:
         """Reconstruct zero-privilege 3D scene and optional ESDF from live RGB-D."""
         raw = self.hal.observe() if (obs is None or not obs.cameras) else obs
@@ -438,12 +495,18 @@ class UniversalGraspPlaceEngine:
             )
             if np.linalg.norm(start - end) > min(r, s):
                 capsules.append((start, end, min(r, s)))
-        snapshot = self.perceiver.perceive(
+        perceiver = self.perceiver
+        if partial_view and hasattr(perceiver, "min_object_points"):
+            # Keep the ordinary scene filter unchanged on subsequent requests.
+            perceiver = copy(perceiver)
+            perceiver.min_object_points = min(6, perceiver.min_object_points)
+        snapshot = perceiver.perceive(
             obs,
             capsules_world=capsules,
             wrist_pose=tcp_tf,
             tool_axis_world=tcp_tf.R @ self._tcp_hand.approach_axis,
             workspace_bounds=self.workspace_bounds,
+            **({"voxel_size": 0.002} if partial_view else {}),
         )
         perceive_ms = _ms(t0)
 
@@ -479,25 +542,27 @@ class UniversalGraspPlaceEngine:
         dist = float(np.linalg.norm(q_goal - q_start))
         step = self.max_step_rad * (0.6 if phase == "carry" else 1)
         n = max(1, math.ceil(dist / max(step, 0.02)))
-        if phase == "carry" and check_monitor:
-            # Consecutive large setpoint jumps can look like a stalled joint
-            # even while the loaded arm tracks normally. Limit each joint's
-            # increment to the tracking tolerance, keeping the monitor active.
-            tolerance = 0.6 * self.monitor.config.stall_error_rad
-            if tolerance > 0:
-                n = max(n, math.ceil(float(np.max(np.abs(q_goal - q_start))) / tolerance))
+        lag_limit = 0.6 * self.monitor.config.stall_error_rad if (phase == "carry" and check_monitor) else 0.0
         for k in range(1, n + 1):
             alpha = k / n
             q_cmd = q_start + alpha * (q_goal - q_start)
             obs, ev = self.step_hal(
-                obs,
-                q_cmd,
-                grip_width_m=grip_width_m,
-                phase=phase,
-                check_monitor=check_monitor,
+                obs, q_cmd, grip_width_m=grip_width_m, phase=phase, check_monitor=check_monitor,
             )
             if ev is not None:
                 return obs, ev
+            if lag_limit > 0.0:
+                waited = 0
+                while float(np.max(np.abs(q_cmd - self._arm_q(obs)))) > lag_limit and waited < max(1, settle_ticks):
+                    prev_q = self._arm_q(obs)
+                    obs, ev = self.step_hal(
+                        obs, q_cmd, grip_width_m=grip_width_m, phase=phase, check_monitor=check_monitor,
+                    )
+                    if ev is not None:
+                        return obs, ev
+                    waited += 1
+                    if float(np.max(np.abs(self._arm_q(obs) - prev_q))) < 1e-4:
+                        break
         if settle_ticks:
             settle_ticks = max(2, math.ceil(settle_ticks * self._tick_scale))
         for _ in range(settle_ticks):
@@ -565,10 +630,12 @@ class UniversalGraspPlaceEngine:
             free_yaw=free_yaw,
             restarts=4,
         )
+        q_sol = self.planner.nearest_equivalent_q(q_sol, q_seed)
         if free_yaw:
             # A small translation error alone says nothing about tool tilt.
             actual = self.chain.forward_kinematics(q_sol)[0]
-            aligned = actual.R[:, 2] @ pose.R[:, 2] >= math.cos(0.04)
+            axis = self._tcp_hand.approach_axis
+            aligned = (actual.R @ axis) @ (pose.R @ axis) >= math.cos(0.04)
             return q_sol, pos_err, bool(pos_err < 0.005 and aligned)
         return q_sol, pos_err, bool(ok or (pos_err < 0.005 and rot_err < 0.08))
 
@@ -584,15 +651,27 @@ class UniversalGraspPlaceEngine:
         timings_ms: dict[str, float] | None = None,
     ) -> tuple[RobotObservation, float, Any]:
         q_start = self._arm_q(obs)
+        # The IK seed can be a neutral posture or the grasp configuration.
+        # Choose the branch for the actual start before checking any edges.
+        if phase in ("approach", "carry"):
+            q_goal = self.planner.nearest_equivalent_q(q_goal, q_start)
         min_clear = 1.0
         if self.enable_collision_planning and self.esdf is not None:
             t0 = monotonic_ns()
-            # A close endpoint can bound the attainable clearance of the
-            # whole path. Still reject penetration, including the payload.
             start_clearance, goal_clearance = (self.planner.state_clearance(
                 q, esdf=self.esdf, attached_radius_m=attached_radius_m
             ) for q in (q_start, q_goal))
-            margin = _transit_margin(self.min_clearance_m, start_clearance, goal_clearance)
+            # A shallow graze may only relax the initial, receding samples.
+            # Restore the requested scene margin for the rest of the path.
+            margin = _transit_margin(
+                self.min_clearance_m, math.inf if start_clearance < 0 else start_clearance,
+                goal_clearance,
+            )
+            if phase == "idle" and start_clearance < 0 and (
+                start_clearance < -0.004 or goal_clearance <= 0 or attached_radius_m > 0
+                or grip_width_m is None or grip_width_m < self._tcp_hand.max_aperture_m - 0.001
+            ):
+                raise _MotionBlocked("no_safe_idle_path")
             traj = self.planner.plan(
                 q_start,
                 q_goal,
@@ -604,26 +683,20 @@ class UniversalGraspPlaceEngine:
                 smooth=True,
             )
             min_clear = float(traj.min_clearance_m)
-            waypoints = traj.waypoints
-            if not traj.success:
-                # Separate arm-to-arm spacing from scene clearance. Nearby
-                # links may pass each other while still clearing a tall wall
-                # by the requested distance. Check the entire direct segment.
-                count = 1 + math.ceil(np.linalg.norm(q_goal - q_start) / 0.025)
-                direct = np.linspace(q_start, q_goal, max(2, count))
-                scene_check = MotionPlanner(self.morphology, check_self_collision=False)
-                min_clear = math.inf
-                for q in direct:
-                    internal = self.planner.state_clearance(q, attached_radius_m=attached_radius_m)
-                    external = scene_check.state_clearance(
-                        q, esdf=self.esdf, attached_radius_m=attached_radius_m
-                    )
-                    if internal <= 0 or external < margin:
-                        waypoints = None
-                        break
-                    min_clear = min(min_clear, internal, external)
-                else:
-                    waypoints = direct
+            waypoints = traj.waypoints if traj.success else None
+            if phase == "approach":
+                self._approach_path = waypoints
+            elif (phase == "idle" and waypoints is None and self._approach_path is not None
+                  and self.planner._within_limits(q_start) and self.planner._within_limits(q_goal)):
+                # The return search can miss the corridor found on approach.
+                # Check both new connections and the reversed path together.
+                back = np.vstack((q_start, self._approach_path[::-1], q_goal))
+                valid, min_clear = self.planner._path_clearance(
+                    back, esdf=self.esdf, min_clearance_m=margin,
+                    attached_radius_m=attached_radius_m, check_step=0.01, allow_escape=True,
+                )
+                if valid:
+                    waypoints = back
             if timings_ms is not None:
                 timings_ms["plan_ms"] = timings_ms.get("plan_ms", 0.0) + _ms(t0)
             if waypoints is None:
@@ -658,14 +731,25 @@ class UniversalGraspPlaceEngine:
         q_seed = self._arm_q(obs)
         # Scale Cartesian sampling together with the configured joint rate.
         n_waypoints = max(2, math.ceil(n_waypoints * self._tick_scale))
-        for k in range(1, max(1, n_waypoints) + 1):
-            alpha = k / max(1, n_waypoints)
+        # Solve the segment before issuing any commands. A failed lift can
+        # then be shortened from the same measured pose, with the jaws loaded.
+        targets = []
+        for k in range(1, n_waypoints + 1):
+            alpha = k / n_waypoints
             p_k = start_pose.p + alpha * (goal_pose.p - start_pose.p)
             R_k = (rodrigues(axis, alpha * angle) @ start_pose.R) if angle > 1e-8 else start_pose.R
             q_k, _, ok_k = self._solve_ik_for_pose(Transform(p_k, R_k), q_seed)
+            if ok_k and phase == "carry" and np.max(np.abs(q_k - q_seed)) > 0.5:
+                # Two accurate endpoints can straddle an elbow branch change.
+                # Reject a large joint arc that leaves the straight lift.
+                midpoint = self.chain.forward_kinematics((q_seed + q_k) * 0.5)[0]
+                prev = targets[-1][0] if targets else start_pose.p
+                ok_k = np.linalg.norm(midpoint.p - 0.5 * (prev + p_k)) <= 0.01
             if not ok_k:
                 raise _MotionBlocked(f"unreachable_{phase}_waypoint")
+            targets.append((p_k, q_k))
             q_seed = q_k
+        for k, (p_k, q_k) in enumerate(targets, 1):
             is_last = k == n_waypoints
             obs, ev = self._move_joint_linear(
                 obs,
@@ -701,16 +785,103 @@ class UniversalGraspPlaceEngine:
         if phase == "place":
             ticks = max(3, math.ceil(ticks * self._tick_scale))
         previous = None
+        stable = 0
+        hand = self._tcp_hand
+        closing_linkage = self._pivoting_jaw and width_m <= hand.min_aperture_m
+        opening = (phase == "approach" and obs.gripper_width_m is not None
+                   and obs.gripper_width_m.size and obs.gripper_width_m[0] < width_m)
+        command = width_m
+        if closing_linkage and obs.gripper_width_m is not None and obs.gripper_width_m.size:
+            command = float(obs.gripper_width_m[0])
+            ticks = max(ticks, math.ceil((command - width_m) * obs.control_hz / 0.5) + 2)
+        if self._pivoting_jaw and not opening:
+            # Closed-loop aperture guard: if open-loop linkage calibration leaves
+            # the measured jaw >> requested gap (e.g., 4-bar 140mm Robotiq), trim
+            # the internal command smoothly until the pads actually engage.
+            cmd_floor = width_m
+            for _ in range(ticks):
+                command = max(cmd_floor, command - 0.5 / obs.control_hz)
+                obs, _ = self.step_hal(obs, q, grip_width_m=command, phase=phase, check_monitor=False)
+                if obs.gripper_width_m is not None and np.size(obs.gripper_width_m):
+                    width = float(np.ravel(obs.gripper_width_m)[0])
+                    if command > cmd_floor:
+                        continue
+                    if abs(width - width_m) < 0.001:
+                        break
+                    stable = stable + 1 if previous is not None and abs(width - previous) < 0.0005 else 0
+                    not_closing = previous is not None and width >= previous - 0.002
+                    if not_closing and width > width_m + 0.035 and cmd_floor > hand.min_aperture_m:
+                        cmd_floor = max(hand.min_aperture_m, cmd_floor - 0.008)
+                        stable = 0
+                        previous = width
+                        continue
+                    still_closed = width_m > hand.min_aperture_m and width <= hand.min_aperture_m + 0.001
+                    if not still_closed and stable >= 2:
+                        break
+                    previous = width
+            self._last_grip_cmd = cmd_floor
+            return obs
+        self._last_grip_cmd = width_m
         for _ in range(ticks):
-            obs, _ = self.step_hal(obs, q, grip_width_m=width_m, phase=phase, check_monitor=False)
+            # Ramp the requested gap through contact, then hold the final
+            # setpoint. A stationary pad during the ramp is not yet clamped.
+            command = max(width_m, command - 0.5 / obs.control_hz)
+            obs, _ = self.step_hal(obs, q, grip_width_m=command, phase=phase, check_monitor=False)
             if obs.gripper_width_m is not None and np.size(obs.gripper_width_m):
                 width = float(np.ravel(obs.gripper_width_m)[0])
-                if abs(width - width_m) < 0.001:
+                if command > width_m:
+                    continue
+                if abs(width - width_m) < 0.001 or (opening and width >= 0.85 * width_m):
                     break
-                if previous is not None and abs(width - previous) < 0.0003:
+                stable = stable + 1 if previous is not None and abs(width - previous) < 0.0005 else 0
+                still_closed = width_m > hand.min_aperture_m and width <= hand.min_aperture_m + 0.001
+                if not still_closed and stable >= 2:
                     break
                 previous = width
         return obs
+
+    @property
+    def _linked_jaw(self) -> bool:
+        """Opposed drives with passive links or a pair of closing rotary drives."""
+        hand = self._tcp_hand
+        if hand.kind not in ("parallel_jaw", "hinge_jaw") or len(hand.open_ctrl) < 2:
+            return False
+        return len(hand.hand_joint_indices) > len(hand.open_ctrl) or (
+            len(hand.closed_ctrl) == 2 and np.allclose(hand.open_ctrl, 0.)
+            and np.all(hand.closed_ctrl != 0.)
+        )
+
+    @property
+    def _pivoting_jaw(self) -> bool:
+        return self._tcp_hand.kind == "hinge_jaw" or self._linked_jaw
+
+    def _close_grasp(
+        self, obs: RobotObservation, grasp: GraspCandidate, obj: PerceivedObject,
+    ) -> tuple[RobotObservation, GraspCandidate]:
+        """Ramp from the approach opening, then keep one gap for holding and loss detection."""
+        from rua.grasp.grasp_synth import _span
+
+        hand = self._tcp_hand
+        if self._pivoting_jaw:
+            floor, squeeze, ticks, hold_ticks = hand.min_aperture_m + 0.005, 0.012, 5, 22
+        elif hand.kind == "parallel_jaw" and hand.max_aperture_m <= 0.075:
+            floor, squeeze, ticks, hold_ticks = hand.min_aperture_m, 0.060, 3, 22
+        else:
+            return self._hold_grip(obs, grasp.close_width_m, ticks=12), grasp
+
+        axis = grasp.pose.R @ hand.closing_axis
+        if grasp.strategy == "rim_pinch" and grasp.contact_points is not None:
+            width = float(np.ptp(grasp.contact_points @ axis))
+        else:
+            width = _span(obj.points @ axis)
+        target = min(grasp.width_m, max(floor, width - squeeze))
+        q = self._last_cmd_arm if self._last_cmd_arm is not None else self._arm_q(obs)
+        # Only the final setpoint can satisfy the stable-gap stopping test.
+        for gap in np.linspace(grasp.width_m, target, ticks + 1)[1:-1]:
+            obs, _ = self.step_hal(obs, q, grip_width_m=float(gap), phase="approach")
+        obs = self._hold_grip(obs, target, ticks=hold_ticks)
+        final_target = min(target, getattr(self, "_last_grip_cmd", target))
+        return obs, replace(grasp, close_width_m=final_target)
 
     def _look_aside(
         self,
@@ -744,6 +915,7 @@ class UniversalGraspPlaceEngine:
         target_query: str | None,
         mode: str,
         timings: dict[str, float],
+        retry: tuple[PerceivedObject, np.ndarray] | None = None,
     ) -> tuple[RobotObservation, SceneSnapshot, PerceivedObject, PerceivedObject | None]:
         """Require a distinct, color-consistent source and destination in one view."""
         start = self.chain.forward_kinematics(self._arm_q(obs))[0]
@@ -753,15 +925,20 @@ class UniversalGraspPlaceEngine:
                 t0 = monotonic_ns()
                 obs = self._look_aside(obs, start, angle, timings)
                 timings["active_look_ms"] = timings.get("active_look_ms", 0.0) + _ms(t0)
-            snapshot, ms, _ = self.perceive(obs, build_esdf=False)
+            # Retain more returns from a small exposed patch after a drop.
+            snapshot, ms, _ = self.perceive(
+                obs, build_esdf=False, partial_view=retry is not None,
+            )
             timings["perceive_ms"] = timings.get("perceive_ms", 0.0) + ms
             obj = target = None
             if snapshot.objects:
                 obj = self.perceiver.resolve_query(snapshot, query)
                 if target_query:
                     target = self.perceiver.resolve_query(snapshot, target_query)
+            if obj is None or not _query_matches(query, obj):
+                obj = _retry_cluster(snapshot, query, *retry) if retry is not None else None
             found = (
-                obj is not None and _query_matches(query, obj)
+                obj is not None
                 and (mode != "stack" or len(snapshot.objects) >= 2)
                 and (not target_query or (
                     target is not None and target.object_id != obj.object_id
@@ -801,6 +978,8 @@ class UniversalGraspPlaceEngine:
             # The closest elbow branch can put the forearm below the table.
             # A neutral seed lets a non-redundant arm try the other branch.
             seeds.append((self.morphology.lower_limits + self.morphology.upper_limits) * 0.5)
+        best = None
+        best_travel = math.inf
         for seed in seeds:
             q, _, ok = self._solve_ik_for_pose(grasp.pose, seed)
             if not ok or self._arm_clearance(q) < 0:
@@ -811,8 +990,15 @@ class UniversalGraspPlaceEngine:
             if (self.enable_collision_planning and self.esdf is not None
                     and self.planner.state_clearance(q_pre, esdf=self.esdf) < 0):
                 continue
-            return q_pre, q
-        return None
+            q_pre = self.planner.nearest_equivalent_q(q_pre, q_cur)
+            q = self.planner.nearest_equivalent_q(q, q_pre)
+            travel = np.linalg.norm(q_pre - q_cur) + np.linalg.norm(q - q_pre)
+            if travel < best_travel:
+                best, best_travel = (q_pre, q), travel
+            # Only pay for another elbow branch on a long six-axis approach.
+            if len(q_cur) != 6 or travel < math.pi:
+                break
+        return best
 
     @staticmethod
     def _hold_goal(
@@ -834,20 +1020,30 @@ class UniversalGraspPlaceEngine:
 
     def _placement_options(
         self, places: list[PlaceCandidate], q_grasp: np.ndarray,
+        *, target_yaw: float | None = None, support_normal: np.ndarray | None = None,
     ) -> Iterator[PlaceCandidate]:
         """Prefer synthesized poses. Relax only yaw on an unconstrained vertical delivery."""
         yield from places
-        if self.morphology.dof > 6:
+        if target_yaw is not None or self.morphology.dof > 6:
             return
+        axis = np.array([0., 0., 1.]) if support_normal is None else normalize(support_normal)
+        tried = set()
         for place in places:
             if place.mode not in ("upright", "stack", "hold"):
                 continue
             tcp = place.tcp_pose
-            if abs(tcp.R[2, 2]) < math.cos(0.04):
+            approach = tcp.R @ self._tcp_hand.approach_axis
+            if abs(approach @ axis) < math.cos(0.04):
                 continue
             # Get a feasible yaw at the limiting endpoint. Rotate the entire
             # transfer about the object, then recheck all waypoints with exact IK.
             for goal in (tcp, place.preplace_pose):
+                # With a centred grasp, all twelve yaws give the same
+                # position and tool axis to the yaw-free solver.
+                key = tuple(np.round(np.r_[goal.p, goal.R @ self._tcp_hand.approach_axis], 6))
+                if key in tried:
+                    continue
+                tried.add(key)
                 q, _, ok = self._solve_ik_for_pose(goal, q_grasp, free_yaw=True)
                 if not ok:
                     continue
@@ -855,7 +1051,7 @@ class UniversalGraspPlaceEngine:
                 yaw = math.atan2(delta[1, 0] - delta[0, 1], delta[0, 0] + delta[1, 1])
                 if abs(yaw) < 1e-4:
                     continue
-                rot = rodrigues(np.array([0., 0., 1.]), yaw)
+                rot = rodrigues(axis, yaw)
                 center = place.object_pose.p
                 turn = Transform(center - rot @ center, rot)
                 yield replace(
@@ -863,6 +1059,140 @@ class UniversalGraspPlaceEngine:
                     preplace_pose=turn @ place.preplace_pose,
                     retreat_pose=turn @ place.retreat_pose,
                 )
+
+    def _upright_options(
+        self, places: list[PlaceCandidate], obj: PerceivedObject, grasp: GraspCandidate,
+        snapshot: SceneSnapshot, q_grasp: np.ndarray, target_xy: np.ndarray | list[float] | None,
+        target_yaw: float | None,
+    ) -> Iterator[PlaceCandidate]:
+        """Try checked upright poses, then recheck any off-grid yaw."""
+        options = self._placement_options(
+            places, q_grasp, target_yaw=target_yaw, support_normal=snapshot.table_normal,
+        )
+        for index, place in enumerate(options):
+            if index < len(places):
+                yield place
+                continue
+            # Free yaw rotates the footprint, including any off-centre grasp.
+            turn = place.tcp_pose.R @ grasp.pose.R.T
+            yaw = float(rot_to_rotvec(turn) @ normalize(snapshot.table_normal))
+            matches = self.place_synth.synthesize(
+                obj, grasp, snapshot, self._tcp_hand, mode="upright",
+                target_xy=target_xy, target_yaw=yaw,
+            )
+            for candidate in matches:
+                if (np.linalg.norm(candidate.object_pose.p - place.object_pose.p) < 0.001
+                        and np.linalg.norm(rot_to_rotvec(
+                            candidate.object_pose.R @ place.object_pose.R.T
+                        )) < 0.04):
+                    yield candidate
+                    break
+
+    def _loaded_placements(
+        self, options: Iterator[PlaceCandidate], snapshot: SceneSnapshot,
+        grasp: GraspCandidate, shape: PerceivedObject, radius: float, lift: float,
+    ) -> Iterator[PlaceCandidate]:
+        """Use the same arrival height for IK and execution, trying yaw before a lower lift."""
+        lower = []
+        for place in options:
+            pre = place.preplace_pose
+            if pre.p[2] <= place.tcp_pose.p[2] + 0.025:
+                yield place  # Keep a low-ceiling lateral approach intact.
+                continue
+            z = self._carry_height(
+                snapshot, grasp.pose.p, pre.p, radius, lift, shape.object_id,
+                object_height_m=shape.height_m,
+            )
+            place = replace(place, preplace_pose=Transform(np.r_[pre.p[:2], z], pre.R))
+            yield place
+            alternative = self._lower_preplace(place, grasp, snapshot, radius)
+            if alternative is not None:
+                lower.append(alternative)
+        yield from lower
+
+    def _upright_transfers(
+        self, places: list[PlaceCandidate], obj: PerceivedObject, grasp: GraspCandidate,
+        snapshot: SceneSnapshot, q_grasp: np.ndarray, target_xy: np.ndarray | list[float] | None,
+        target_yaw: float | None, shape: PerceivedObject, radius: float, lift: float,
+    ) -> Iterator[PlaceCandidate]:
+        straight = self._upright_options(places, obj, grasp, snapshot, q_grasp, target_xy, target_yaw)
+        yield from self._loaded_placements(straight, snapshot, grasp, shape, radius, lift)
+        if self.morphology.dof == 6 and target_yaw is None and places:
+            synth = self.place_synth
+            if not hasattr(synth, "tilted_upright"):
+                return
+            tilted = synth.tilted_upright(
+                obj, grasp, snapshot, self._tcp_hand, places,
+                base_xy=self.morphology.base_pose.p[:2],
+            )
+            yield from self._loaded_placements(iter(tilted), snapshot, grasp, shape, radius, lift)
+
+    def _lower_preplace(
+        self, place: PlaceCandidate, grasp: GraspCandidate, snapshot: SceneSnapshot, radius: float,
+    ) -> PlaceCandidate | None:
+        """Shorten a vertical transfer by 3 cm, leaving room for the payload."""
+        pre = place.preplace_pose
+        z = pre.p[2] - 0.03
+        if (place.mode != "upright" or z < max(grasp.pose.p[2], place.tcp_pose.p[2]) + 0.03
+                or z < place.support_z_m + radius + self.min_clearance_m + self.esdf_voxel_m):
+            return None
+        if not self.enable_collision_planning and z < self._crossing_height(
+            snapshot, grasp.pose.p, pre.p, radius, grasp.object_id,
+        ):
+            return None
+        lowered = Transform(np.r_[pre.p[:2], z], pre.R)
+        retreat = place.retreat_pose
+        if retreat.p[2] > z and np.allclose(retreat.p[:2], pre.p[:2]):
+            retreat = Transform(lowered.p, retreat.R)
+        return replace(place, preplace_pose=lowered, retreat_pose=retreat)
+
+    def _placement_ik(
+        self, place: PlaceCandidate, q_seed: np.ndarray, radius: float,
+    ) -> np.ndarray | None:
+        """Check loaded arrival, contact and withdrawal on the same IK branch."""
+        q_pre, _, ok = self._solve_ik_for_pose(place.preplace_pose, q_seed)
+        if not ok:
+            return None
+        if (self.enable_collision_planning and self.esdf is not None
+                and self.planner.state_clearance(
+                    q_pre, esdf=self.esdf, attached_radius_m=radius
+                ) < 0):
+            return None
+        q_place, _, ok = self._solve_ik_for_pose(place.tcp_pose, q_pre)
+        if not ok or self._arm_clearance(q_place) < 0:
+            return None
+        if place.mode != "hold" and not self._solve_ik_for_pose(place.retreat_pose, q_place)[2]:
+            return None
+        return q_pre
+
+    def _carry_retries(
+        self, place: PlaceCandidate, grasp: GraspCandidate, obj: PerceivedObject,
+        snapshot: SceneSnapshot, radius: float, *, allow_yaw: bool, lift_failed: bool,
+    ) -> Iterator[PlaceCandidate]:
+        """Reuse the held grasp. Only a failed lift requires a lower source height."""
+        lower = self._lower_preplace(place, grasp, snapshot, radius)
+        if lower is not None:
+            yield lower
+        if not allow_yaw or (lift_failed and lower is None):
+            return
+        # A different wrist yaw can open an elbow corridor during transit.
+        # Keep the same support face, object centre and grasp transform.
+        normal = normalize(snapshot.table_normal)
+        for other in self.place_synth.synthesize(
+            obj, grasp, snapshot, self._tcp_hand, mode="upright", target_xy=place.object_pose.p[:2],
+        ):
+            turn = other.object_pose.R @ place.object_pose.R.T
+            if (np.linalg.norm(turn @ normal - normal) > 1e-4 or np.allclose(turn, np.eye(3))
+                    or other.preplace_pose.p[2] <= other.tcp_pose.p[2] + 0.025):
+                continue
+            pre = other.preplace_pose
+            z = place.preplace_pose.p[2]
+            other = replace(other, preplace_pose=Transform(np.r_[pre.p[:2], z], pre.R))
+            if lift_failed:
+                other = self._lower_preplace(other, grasp, snapshot, radius)
+                if other is None:
+                    continue
+            yield other
 
     def _select_transfer(
         self,
@@ -873,6 +1203,8 @@ class UniversalGraspPlaceEngine:
         mode: str,
         target_xy: np.ndarray | list[float] | None,
         target_xyz: np.ndarray | None = None,
+        target_yaw: float | None = None,
+        lift_height_m: float = 0.09,
         target: PerceivedObject | None,
         region_bounds: tuple[np.ndarray, np.ndarray] | None,
         timings: dict[str, float],
@@ -880,6 +1212,7 @@ class UniversalGraspPlaceEngine:
     ) -> tuple[GraspCandidate, np.ndarray, PlaceCandidate, float]:
         """Choose a reachable grasp together with its release and withdrawal."""
         from rua.grasp.grasp_synth import _grasp_geometry
+        from rua.grasp.place_synth import UPRIGHT_YAW_COUNT
 
         hand = self._tcp_hand
         start = monotonic_ns()
@@ -920,14 +1253,15 @@ class UniversalGraspPlaceEngine:
                 for candidate in candidates[i:i + pair_size]:
                     ik = self._grasp_ik(candidate, q_cur)
                     if ik is not None:
-                        reachable.append((candidate, *ik))
-                        if np.linalg.norm(ik[0] - q_cur) < 2.0:
+                        travel = np.linalg.norm(ik[0] - q_cur) + np.linalg.norm(ik[1] - ik[0])
+                        reachable.append((travel, candidate, *ik))
+                        if travel < 2.0:
                             break
                 if not reachable:
                     continue
                 if trace is not None:
                     trace.reachable_grasps += 1
-                g, q_pre, q_grasp = min(reachable, key=lambda item: np.linalg.norm(item[1] - q_cur))
+                _, g, q_pre, q_grasp = min(reachable, key=lambda item: item[0])
                 timings["grasp_synth_ms"] = timings.get("grasp_synth_ms", 0.0) + _ms(start)
                 start = monotonic_ns()
                 shape = _grasp_geometry(obj, snapshot.table_z_m)
@@ -950,10 +1284,19 @@ class UniversalGraspPlaceEngine:
                 else:
                     places = self.place_synth.synthesize(
                         obj, g, snapshot, hand, mode=mode, target_xy=target_xy,
-                        target_object=target, region_bounds=region_bounds, max_candidates=8,
+                        target_object=target, region_bounds=region_bounds,
+                        max_candidates=UPRIGHT_YAW_COUNT if mode == "upright" else 8,
+                        **({"target_yaw": target_yaw} if target_yaw is not None else {}),
                     )
                 reason = "no_ik_feasible_placement" if places else "no_stable_placement"
-                for p in self._placement_options(places, q_grasp):
+                if mode == "upright":
+                    options = self._upright_transfers(
+                        places, obj, g, snapshot, q_grasp, target_xy, target_yaw,
+                        shape, radius, lift_height_m,
+                    )
+                else:
+                    options = self._placement_options(places, q_grasp, target_yaw=target_yaw)
+                for p in options:
                     if self.enable_collision_planning and self.esdf is not None and mode == "support":
                         lift = Transform(np.array([*g.pose.p[:2], p.preplace_pose.p[2]]), g.pose.R)
                         q_lift, _, ok = self._solve_ik_for_pose(lift, q_grasp)
@@ -961,19 +1304,12 @@ class UniversalGraspPlaceEngine:
                             q_lift, esdf=self.esdf, attached_radius_m=radius
                         ) < 0:
                             continue
-                    q_pp, _, ok = self._solve_ik_for_pose(p.preplace_pose, q_grasp)
-                    if not ok:
+                    q_pp = self._placement_ik(p, q_grasp, radius)
+                    if q_pp is None:
                         continue
-                    if (self.enable_collision_planning and self.esdf is not None
-                            and self.planner.state_clearance(
-                                q_pp, esdf=self.esdf, attached_radius_m=radius
-                            ) < 0):
-                        continue
-                    q_pl, _, ok = self._solve_ik_for_pose(p.tcp_pose, q_pp)
-                    if not ok or self._arm_clearance(q_pl) < 0:
-                        continue
-                    if mode != "hold" and not self._solve_ik_for_pose(p.retreat_pose, q_pl)[2]:
-                        continue
+                    # Redundant arms can reach the same pose with a different
+                    # elbow configuration. Retain the one checked with payload.
+                    self._preplace_q = q_pp
                     timings["place_synth_ms"] = timings.get("place_synth_ms", 0.0) + _ms(start)
                     return g, q_pre, p, radius
                 timings["place_synth_ms"] = timings.get("place_synth_ms", 0.0) + _ms(start)
@@ -989,11 +1325,33 @@ class UniversalGraspPlaceEngine:
         radius: float,
         lift: float,
         carried_id: str,
+        *,
+        object_height_m: float | None = None,
+        tabletop: bool = True,
     ) -> float:
-        """Leave space for the whole payload above intervening obstacles."""
-        height = max(start[2] + lift, end[2])
-        # Clustering separates movable objects from the static obstacle cloud.
-        # Both constrain the payload sweep. Omit only the object in the jaws.
+        """Bound tabletop lifts. The loaded planner routes around taller obstacles."""
+        if object_height_m is None:
+            object_height_m = next((
+                o.height_m for o in snapshot.objects if o.object_id == carried_id
+            ), 0.0) if self.enable_collision_planning else 0.0
+        floor = snapshot.table_z_m + max(0.11, object_height_m + radius + 0.03)
+        height = max(start[2] + lift, end[2], floor)
+        ceiling = snapshot.table_z_m + min(0.22, max(0.11, object_height_m + 0.08))
+        if tabletop:
+            height = min(height, ceiling)
+            if self.enable_collision_planning and height == ceiling:
+                return float(max(start[2], height))
+        over = self._crossing_height(snapshot, start, end, radius, carried_id)
+        # Without a planner the straight sweep must clear obstacles vertically.
+        if tabletop and self.enable_collision_planning:
+            over = min(over, ceiling)
+        return float(max(start[2], height, over))
+
+    def _crossing_height(
+        self, snapshot: SceneSnapshot, start: np.ndarray, end: np.ndarray,
+        radius: float, carried_id: str,
+    ) -> float:
+        """Height needed to cross the sensed objects and static points in a straight line."""
         pts = np.vstack([snapshot.obstacle_points] + [
             obj.points for obj in snapshot.objects if obj.object_id != carried_id
         ])
@@ -1004,8 +1362,8 @@ class UniversalGraspPlaceEngine:
             margin = radius + self.min_clearance_m + self.esdf_voxel_m
             crossing = pts[(dist <= margin) & (t > 0) & (t < 1)]
             if len(crossing):
-                height = max(height, float(np.max(crossing[:, 2])) + margin)
-        return float(height)
+                return float(np.max(crossing[:, 2])) + margin
+        return snapshot.table_z_m
 
     def _empty_grasp(self, obs: RobotObservation, grasp: GraspCandidate) -> bool:
         width = obs.gripper_width_m
@@ -1013,7 +1371,17 @@ class UniversalGraspPlaceEngine:
             return False
         # An unobstructed jaw can also settle at a nonzero commanded gap.
         limit = max(self._tcp_hand.min_aperture_m, grasp.close_width_m)
-        return float(np.ravel(width)[0]) <= limit + 0.003
+        gap = float(np.ravel(width)[0])
+        return gap <= limit + 0.003 or (self._pivoting_jaw and gap >= grasp.width_m - 0.001)
+
+    def _lift_payload(
+        self, obs: RobotObservation, start: Transform, height: float, grip: float,
+    ) -> tuple[RobotObservation, Any]:
+        lift = Transform(np.r_[start.p[:2], height], start.R)
+        return self._move_cartesian_linear(
+            obs, start, lift, n_waypoints=max(5, math.ceil((height - start.p[2]) / 0.018)),
+            grip_width_m=grip, phase="carry", check_monitor=True, settle_ticks=5,
+        )
 
     def pick_and_place(
         self,
@@ -1021,6 +1389,7 @@ class UniversalGraspPlaceEngine:
         *,
         target_xy: np.ndarray | list[float] | None = None,
         target_xyz: np.ndarray | list[float] | None = None,
+        target_yaw: float | None = None,
         target_query: str | None = None,
         place_mode: str = "upright",
         region_bounds: tuple[np.ndarray, np.ndarray] | None = None,
@@ -1029,6 +1398,8 @@ class UniversalGraspPlaceEngine:
     ) -> EpisodeTrace:
         """Pick and release, or hold the sensed object centre at world-frame target_xyz.
 
+        For upright placement, target_yaw specifies a rotation in radians
+        about the support normal. Omit it to let the arm choose a reachable yaw.
         Readiness measures time to the first feasible grasp and placement.
         A viewpoint adjustment can dispatch an action before that pair is ready.
         """
@@ -1036,8 +1407,11 @@ class UniversalGraspPlaceEngine:
         self._steps = 0
         self._first_action_ns = None
         self._last_cmd_arm = None
+        self._approach_path = None
         self._step_limit = max_steps
         mode = place_mode.strip().lower()
+        if target_yaw is not None and (mode == "hold" or not math.isfinite(target_yaw)):
+            raise ValueError("target_yaw requires a finite placement angle in radians")
         if mode == "hold":
             target_xyz = np.asarray(target_xyz, dtype=np.float64)
             if target_xyz.shape != (3,) or not np.isfinite(target_xyz).all():
@@ -1063,15 +1437,18 @@ class UniversalGraspPlaceEngine:
 
         try:
             obs = self.hal.observe()
+            retry = None
             for attempt in range(budget + 1):
                 trace.recoveries = attempt
                 obs, snapshot, obj, target = self._locate(
-                    obs, object_query, target_query, mode, timings
+                    obs, object_query, target_query, mode, timings, retry
                 )
                 trace.perceived_objects = len(snapshot.objects)
                 q_view = self._arm_q(obs).copy()
+                self._preplace_q = None
                 grasp, q_pre, place, radius = self._select_transfer(
                     obj, snapshot, q_view, mode=mode, target_xy=target_xy, target_xyz=target_xyz,
+                    target_yaw=target_yaw, lift_height_m=lift_height_m,
                     target=target, region_bounds=region_bounds, timings=timings, attempt=attempt,
                 )
                 if trace.request_to_ready_s is None:
@@ -1080,21 +1457,24 @@ class UniversalGraspPlaceEngine:
                 trace.grasp_score = float(grasp.score)
                 trace.place_clearance_m = float(place.clearance_m)
                 t = monotonic_ns()
+                approach_w = hand.max_aperture_m if self._pivoting_jaw else grasp.width_m
                 width = obs.gripper_width_m
-                if width is None or not np.size(width) or np.min(width) < grasp.width_m:
-                    obs = self._hold_grip(obs, grasp.width_m, ticks=5)
+                if width is not None and np.size(width) and width[0] <= hand.min_aperture_m + 0.001:
+                    obs = self._hold_grip(obs, hand.max_aperture_m, ticks=8)
+                elif width is None or not np.size(width) or np.min(width) < 0.85 * grasp.width_m:
+                    obs = self._hold_grip(obs, approach_w, ticks=5)
                 obs, clr, _ = self._plan_and_move(
-                    obs, q_pre, grip_width_m=grasp.width_m, timings_ms=timings
+                    obs, q_pre, grip_width_m=approach_w, timings_ms=timings
                 )
                 clearances.append(clr)
                 obs, _ = self._move_cartesian_linear(
                     obs, tcp_pose(), grasp.pose, n_waypoints=7,
-                    grip_width_m=grasp.width_m, settle_ticks=6,
+                    grip_width_m=approach_w, settle_ticks=6,
                 )
                 record("approach_ms", t)
                 t = monotonic_ns()
+                obs, grasp = self._close_grasp(obs, grasp, obj)
                 grip = grasp.close_width_m
-                obs = self._hold_grip(obs, grip, ticks=12)
                 # With one pad higher than the other, the object can still
                 # rotate into alignment after the first stationary jaw reading.
                 if abs((grasp.pose.R @ hand.closing_axis)[2]) > 0.2:
@@ -1105,21 +1485,35 @@ class UniversalGraspPlaceEngine:
                 record("close_ms", t)
                 failure = "empty_grasp" if self._empty_grasp(obs, grasp) else ""
                 phase = "close"
+                ev = None
                 if not failure:
                     self.monitor.reset()
                     self.monitor.set_table_baseline(snapshot.table_normal, snapshot.table_z_m)
                     phase = "lift"
                     t = monotonic_ns()
                     start = tcp_pose()
-                    height = self._carry_height(
-                        snapshot, start.p, place.preplace_pose.p, radius, lift_height_m, obj.object_id,
+                    pre = place.preplace_pose
+                    vertical = mode == "upright" and pre.p[2] > place.tcp_pose.p[2] + 0.025
+                    height = pre.p[2] if vertical else self._carry_height(
+                        snapshot, start.p, pre.p, radius, lift_height_m, obj.object_id,
+                        object_height_m=obj.height_m, tabletop=mode == "upright",
                     )
-                    lift = Transform(np.array([*start.p[:2], height]), start.R)
-                    obs, ev = self._move_cartesian_linear(
-                        obs, start, lift,
-                        n_waypoints=max(5, math.ceil((height - start.p[2]) / 0.018)),
-                        grip_width_m=grip, phase="carry", check_monitor=True, settle_ticks=5,
-                    )
+                    try:
+                        obs, ev = self._lift_payload(obs, start, height, grip)
+                    except _MotionBlocked as error:
+                        if not vertical or str(error) != "unreachable_carry_waypoint":
+                            raise
+                        for lower in self._carry_retries(
+                            place, grasp, obj, snapshot, radius,
+                            allow_yaw=target_yaw is None, lift_failed=True,
+                        ):
+                            self._preplace_q = self._placement_ik(lower, self._arm_q(obs), radius)
+                            if self._preplace_q is not None:
+                                break
+                        else:
+                            raise
+                        place, height = lower, lower.preplace_pose.p[2]
+                        obs, ev = self._lift_payload(obs, start, height, grip)
                     record("lift_ms", t)
                     if ev is not None:
                         failure = ev.kind
@@ -1129,15 +1523,37 @@ class UniversalGraspPlaceEngine:
                     phase = "carry"
                     t = monotonic_ns()
                     pre = place.preplace_pose
-                    if height > pre.p[2] and pre.p[2] > place.tcp_pose.p[2] + 0.025:
-                        pre = Transform(np.array([*pre.p[:2], height]), pre.R)
-                    q_dest, _, ok = self._solve_ik_for_pose(pre, self._arm_q(obs))
-                    if not ok:
-                        raise _MotionBlocked("unreachable_transport")
-                    obs, clr, ev = self._plan_and_move(
-                        obs, q_dest, grip_width_m=grip, phase=phase, attached_radius_m=radius,
-                        check_monitor=True, timings_ms=timings,
-                    )
+                    if mode == "upright" and self._preplace_q is not None:
+                        q_dest = self._preplace_q
+                    else:
+                        if height > pre.p[2] and pre.p[2] > place.tcp_pose.p[2] + 0.025:
+                            pre = Transform(np.array([*pre.p[:2], height]), pre.R)
+                        q_dest, _, ok = self._solve_ik_for_pose(pre, self._arm_q(obs))
+                        if not ok:
+                            raise _MotionBlocked("unreachable_transport")
+                    alternatives = self._carry_retries(
+                        place, grasp, obj, snapshot, radius,
+                        allow_yaw=target_yaw is None, lift_failed=False,
+                    ) if vertical else ()
+                    for other in chain((place,), alternatives):
+                        if other is not place:
+                            q_dest = self._placement_ik(other, self._arm_q(obs), radius)
+                            if q_dest is None:
+                                continue
+                        try:
+                            obs, clr, ev = self._plan_and_move(
+                                obs, q_dest, grip_width_m=grip, phase=phase, attached_radius_m=radius,
+                                check_monitor=True, timings_ms=timings,
+                            )
+                        except _MotionBlocked as error:
+                            if str(error) != "no_safe_carry_path":
+                                raise
+                            continue
+                        place = other
+                        break
+                    else:
+                        raise _MotionBlocked("no_safe_carry_path")
+                    trace.place_clearance_m = float(place.clearance_m)
                     clearances.append(clr)
                     record("carry_ms", t)
                     if ev is not None:
@@ -1145,10 +1561,33 @@ class UniversalGraspPlaceEngine:
                     elif self._empty_grasp(obs, grasp):
                         failure = "lost_grasp"
                 if failure:
-                    trace.disturbances.append({"kind": failure, "step": self._steps, "phase": phase})
+                    event = {"kind": failure, "step": self._steps, "phase": phase,
+                             "command_width_m": float(grip)}
+                    if ev is not None:
+                        event["detail"] = ev.detail
+                    if obs.gripper_width_m is not None and obs.gripper_width_m.size:
+                        event["width_m"] = float(obs.gripper_width_m[0])
+                    if phase != "close":
+                        estimate = (tcp_pose() @ grasp.pose.inv()).apply(obj.obb_center)
+                        event["estimated_xy_m"] = estimate[:2].tolist()
+                        retry = (obj, estimate[:2])
+                    else:
+                        retry = None
+                    trace.disturbances.append(event)
                     t = monotonic_ns()
                     obs = self._hold_grip(obs, hand.max_aperture_m, ticks=6, phase="idle")
-                    if phase == "close":
+                    q_idle = q_view
+                    if getattr(self.morphology, "hand", self._tcp_hand).approach_axis[2] < -0.9:
+                        # The wrist's local -Z can point down. Clear the table
+                        # in world +Z before starting the open-jaw return plan.
+                        start = tcp_pose()
+                        up = Transform(start.p + [0., 0., 0.06], start.R)
+                        obs, _ = self._move_cartesian_linear(
+                            obs, start, up, grip_width_m=hand.max_aperture_m, phase="idle",
+                        )
+                        if self.morphology.home_q is not None:
+                            q_idle = self.morphology.home_q
+                    elif phase == "close":
                         obs, _ = self._move_cartesian_linear(
                             obs, tcp_pose(), grasp.pregrasp_pose,
                             grip_width_m=hand.max_aperture_m, phase="idle",
@@ -1158,7 +1597,7 @@ class UniversalGraspPlaceEngine:
                         record("recover_ms", t)
                         break
                     obs, _, _ = self._plan_and_move(
-                        obs, q_view, grip_width_m=hand.max_aperture_m,
+                        obs, q_idle, grip_width_m=hand.max_aperture_m,
                         phase="idle", timings_ms=timings,
                     )
                     record("recover_ms", t)

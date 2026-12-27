@@ -8,10 +8,11 @@ and Agent-composable MicroPolicies behind one lightweight facade.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass, field, replace
 import math
 import re
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from time import monotonic_ns
 from typing import Any
 
@@ -19,28 +20,37 @@ import numpy as np
 
 from rua.calibration.actuators import OnlineActuatorCalibrator, OnlineWiringWatcher
 from rua.calibration.camera import SelfCalibCamera
-from rua.grasp.grasp_synth import GraspSynthesizer, _grasp_geometry
-from rua.grasp.place_synth import PlaceSynthesizer
 from rua.hal.contract import CameraFrame, RobotHAL, RobotObservation
 from rua.morphology.kinematics import KinematicChain
-from rua.perception.scene import ScenePerceiver
-from rua.perception.vfm import OpenVocabGrounder
 from rua.planning.esdf import ESDFBuilder
 from rua.planning.planner import MotionPlanner
 from rua.primitives.base import PrimitiveRegistry
-from rua.primitives.manipulation import ManipulationRuntime, manipulation_registry, tcp_hand
-from rua.recovery.engine import RecoveryStrategy, SkillContext
+from rua.primitives.manipulation import (
+    ManipulationRuntime,
+    _directed_axis,
+    _find_handle,
+    _socket_object,
+    _transit_margin,
+    manipulation_registry,
+    tcp_hand,
+)
+from rua.primitives.manipulation import _insertion_pose as _vertical_insertion_pose
+from rua.recovery.engine import RecoveryStrategy
 from rua.recovery.monitor import DisturbanceMonitor, MonitorConfig
 from rua.types import (
     ActuatorMap,
+    ArticulationTrace,
     CameraCalibration,
     GraspCandidate,
+    MatingTrace,
     OccupancyESDF,
     PerceivedObject,
     PlaceCandidate,
+    PushTrace,
     RobotMorphology,
     SceneSnapshot,
     Transform,
+    normalize,
     rodrigues,
     rot_to_rotvec,
 )
@@ -50,9 +60,10 @@ def _ms(start_ns: int) -> float:
     return (monotonic_ns() - start_ns) * 1e-6
 
 
-_COLORS = frozenset(
-    "black white gray red orange brown yellow green cyan blue purple pink magenta".split()
-)
+_COLORS = frozenset({
+    "black", "white", "gray", "red", "orange", "brown", "yellow",
+    "green", "cyan", "blue", "purple", "pink", "magenta",
+})
 
 
 def _query_matches(query: str, obj: PerceivedObject) -> bool:
@@ -109,6 +120,10 @@ class UniversalGraspPlaceEngine:
     ) -> None:
         if not hal.capabilities.live_physics:
             raise ValueError("UniversalGraspPlaceEngine requires a live_physics=True HAL")
+        from rua.grasp import GraspSynthesizer, PlaceSynthesizer
+        from rua.perception.scene import ScenePerceiver
+        from rua.perception.vfm import OpenVocabGrounder
+
         self.hal = hal
         self.morphology = morphology
         self.chain = KinematicChain(morphology)
@@ -221,7 +236,15 @@ class UniversalGraspPlaceEngine:
                 if self._jaw_reversed:
                     grip_width_m = hand.min_aperture_m + hand.max_aperture_m - grip_width_m
                 samples = hand.aperture_samples_m
-                if (hand.kind == "hinge_jaw" and samples is not None
+                joints = self.morphology.metadata.get("hand_q_samples")
+                if (joints is not None and samples is not None
+                        and len(hand.open_ctrl) != len(hand.hand_joint_indices)):
+                    # A tendon drive has a single actuator command but the
+                    # joint-position HAL needs both calibrated finger targets.
+                    order = np.argsort(samples)
+                    cmd = [np.interp(grip_width_m, samples[order], column)
+                           for column in np.asarray(joints)[order].T]
+                elif (hand.kind == "hinge_jaw" and samples is not None
                         and len(samples) > 1 and np.all(np.diff(samples) >= 0)):
                     # A hinged finger does not move linearly with aperture.
                     # Use its measured sweep between closed and open commands.
@@ -404,7 +427,7 @@ class UniversalGraspPlaceEngine:
         # Sparse collision primitives can leave the joint housing between
         # consecutive arm links visible. Mask that connector in RGB-D only.
         links = self.morphology.capsules
-        for i, (left, right) in enumerate(zip(links, links[1:])):
+        for i, (left, right) in enumerate(pairwise(links)):
             if not (0 <= left.link_index < right.link_index < self.morphology.dof):
                 continue
             a, b, r = capsules[i]
@@ -455,7 +478,7 @@ class UniversalGraspPlaceEngine:
         q_start = self._arm_q(obs)
         dist = float(np.linalg.norm(q_goal - q_start))
         step = self.max_step_rad * (0.6 if phase == "carry" else 1)
-        n = max(1, int(math.ceil(dist / max(step, 0.02))))
+        n = max(1, math.ceil(dist / max(step, 0.02)))
         if phase == "carry" and check_monitor:
             # Consecutive large setpoint jumps can look like a stalled joint
             # even while the loaded arm tracks normally. Limit each joint's
@@ -566,14 +589,15 @@ class UniversalGraspPlaceEngine:
             t0 = monotonic_ns()
             # A close endpoint can bound the attainable clearance of the
             # whole path. Still reject penetration, including the payload.
-            endpoint = min(self.planner.state_clearance(
+            start_clearance, goal_clearance = (self.planner.state_clearance(
                 q, esdf=self.esdf, attached_radius_m=attached_radius_m
             ) for q in (q_start, q_goal))
+            margin = _transit_margin(self.min_clearance_m, start_clearance, goal_clearance)
             traj = self.planner.plan(
                 q_start,
                 q_goal,
                 esdf=self.esdf,
-                min_clearance_m=max(0.0, min(self.min_clearance_m, endpoint - 1e-6)),
+                min_clearance_m=margin,
                 attached_radius_m=attached_radius_m,
                 max_iters=450,
                 step_rad=0.18,
@@ -594,7 +618,7 @@ class UniversalGraspPlaceEngine:
                     external = scene_check.state_clearance(
                         q, esdf=self.esdf, attached_radius_m=attached_radius_m
                     )
-                    if internal <= 0 or external < self.min_clearance_m:
+                    if internal <= 0 or external < margin:
                         waypoints = None
                         break
                     min_clear = min(min_clear, internal, external)
@@ -762,7 +786,7 @@ class UniversalGraspPlaceEngine:
             return math.inf
         a, b, r = map(np.asarray, zip(*arm))
         pts = np.linspace(a, b, 9).reshape(-1, 3)
-        return float(np.min(self.esdf.query(pts).reshape(9, -1) - r))
+        return float(np.min(ESDFBuilder.query_trilinear(self.esdf, pts).reshape(9, -1) - r))
 
     def _grasp_ik(
         self, grasp: GraspCandidate, q_cur: np.ndarray
@@ -784,9 +808,9 @@ class UniversalGraspPlaceEngine:
             q_pre, _, ok = self._solve_ik_for_pose(grasp.pregrasp_pose, q)
             if not ok:
                 continue
-            if self.enable_collision_planning and self.esdf is not None:
-                if self.planner.state_clearance(q_pre, esdf=self.esdf) < 0:
-                    continue
+            if (self.enable_collision_planning and self.esdf is not None
+                    and self.planner.state_clearance(q_pre, esdf=self.esdf) < 0):
+                continue
             return q_pre, q
         return None
 
@@ -855,6 +879,8 @@ class UniversalGraspPlaceEngine:
         attempt: int,
     ) -> tuple[GraspCandidate, np.ndarray, PlaceCandidate, float]:
         """Choose a reachable grasp together with its release and withdrawal."""
+        from rua.grasp.grasp_synth import _grasp_geometry
+
         hand = self._tcp_hand
         start = monotonic_ns()
         tcp = self.chain.forward_kinematics(q_cur)[0]
@@ -938,11 +964,11 @@ class UniversalGraspPlaceEngine:
                     q_pp, _, ok = self._solve_ik_for_pose(p.preplace_pose, q_grasp)
                     if not ok:
                         continue
-                    if self.enable_collision_planning and self.esdf is not None:
-                        if self.planner.state_clearance(
-                            q_pp, esdf=self.esdf, attached_radius_m=radius
-                        ) < 0:
-                            continue
+                    if (self.enable_collision_planning and self.esdf is not None
+                            and self.planner.state_clearance(
+                                q_pp, esdf=self.esdf, attached_radius_m=radius
+                            ) < 0):
+                        continue
                     q_pl, _, ok = self._solve_ik_for_pose(p.tcp_pose, q_pp)
                     if not ok or self._arm_clearance(q_pl) < 0:
                         continue
@@ -1192,3 +1218,613 @@ class UniversalGraspPlaceEngine:
         if self.scene is not None:
             trace.perceived_objects = len(self.scene.objects)
         return trace
+
+    def articulate(
+        self,
+        handle_query: str = "handle",
+        target_displacement: float = 0.18,
+        *,
+        mode: str = "auto",
+        direction_hint: np.ndarray | None = None,
+        approach_and_grasp: bool = True,
+        enable_screw_id: bool = True,
+        enable_compliance: bool = True,
+        release_after: bool = True,
+        max_steps: int = 260,
+    ) -> ArticulationTrace:
+        """Pull (+) or push (-) in metres, or radians for explicit revolute targets."""
+        from rua.articulation import ArticulationController, ScrewAxisIdentifier
+
+        started = monotonic_ns()
+        axes = self.runtime.ctx.metadata.setdefault("screw_axes", {})
+        prior = axes.get(handle_query)
+        if prior is not None and mode not in ("auto", prior.joint_type):
+            prior = None
+        sign = -1 if target_displacement < 0 else 1
+        controller_type = ArticulationController
+        if prior is not None and enable_screw_id:
+            # execute() accepts positive travel. Reuse the measured screw at
+            # the new grasp, then allow its normal three-tick online refits.
+            class SeededIdentifier(ScrewAxisIdentifier):
+                @staticmethod
+                def fit(poses, **kwargs):
+                    if len(poses) == 1:
+                        return _directed_axis(prior, poses[0], sign)
+                    return ScrewAxisIdentifier.fit(poses, **kwargs)
+
+            class KnownAxisController(ArticulationController):
+                def _probe(self, servo, hint, close):
+                    return hint, [servo.pose]
+
+            controller_type = KnownAxisController
+
+        controller = controller_type(
+            self.chain, self.morphology, planner=self.planner if self.enable_collision_planning else None,
+            perceiver=self.perceiver,
+        )
+        obs = self.hal.observe()
+        scene, ms, _ = self.perceive(obs, build_esdf=False)
+        wrist = self.chain.forward_kinematics(self._arm_q(obs))[0]
+        try:
+            pose, width = _find_handle(
+                controller, scene, handle_query, self._apply_camera_calibs(obs), wrist,
+            )
+        except (ValueError, LookupError) as exc:
+            return ArticulationTrace(
+                False, 0, _ms(started) * 1e-3, mode, prior, 0., target_displacement,
+                reason=str(exc), timings_ms={"perceive": ms},
+            )
+        if prior is not None:
+            direction_hint = ScrewAxisIdentifier.tangent_at(prior, pose)
+            if enable_screw_id:
+                controller.identifier = SeededIdentifier()
+        direction = -pose.R[:, 2] if direction_hint is None else np.asarray(direction_hint)
+        trace = controller.execute(
+            self.hal, pose, target_displacement=abs(target_displacement), mode=mode,
+            initial_direction_hint=sign * direction, approach_and_grasp=approach_and_grasp,
+            handle_width_m=width, enable_screw_id=enable_screw_id,
+            enable_compliance=enable_compliance, release_after=release_after, max_steps=max_steps,
+        )
+        estimate = trace.axis_estimate
+        if estimate is not None:
+            if sign < 0:
+                estimate = prior or _directed_axis(estimate, pose, sign)
+            if trace.success or estimate.confidence > 0:
+                axes[handle_query] = estimate
+        return replace(
+            trace, target_displacement=sign * trace.target_displacement,
+            displacement_achieved=sign * trace.displacement_achieved,
+            axis_estimate=estimate,
+            total_s=_ms(started) * 1e-3, timings_ms={"perceive": ms, **trace.timings_ms},
+        )
+
+    def _select_object(self, scene: SceneSnapshot, query: str) -> PerceivedObject:
+        try:
+            return scene.by_id(query)
+        except KeyError:
+            obj = self.perceiver.resolve_query(scene, query)
+            if obj is None or not _query_matches(query, obj):
+                raise LookupError(f"unresolved object {query!r}")
+            return obj
+
+    @property
+    def _coupled_jaw(self) -> bool:
+        hand = self.morphology.hand
+        meta = self.morphology.metadata
+        return hand.kind == "parallel_jaw" and (
+            meta.get("tendon_driven", False)
+            or (len(hand.open_ctrl) == 1 and len(hand.hand_joint_indices) > 1
+                and "hand_q_samples" in meta)
+        )
+
+    def _pad_to_tcp(self) -> Transform:
+        """Center a coupled jaw whose calibrated TCP lies on one of several pads."""
+        if not self._coupled_jaw:
+            return Transform.identity()
+        q = np.zeros(self.chain.dof)
+        tcp = self.chain.forward_kinematics(q)[0]
+        wrist = self.chain.forward_kinematics(q, tcp_local=np.zeros(3))[0].p
+        caps = self.chain.link_capsules_world(q)
+        pads = np.array([(a + b) / 2 for c, (a, b, _) in zip(self.morphology.capsules, caps)
+                         if c.link_index == self.chain.dof])
+        if len(pads) < 2:
+            return Transform.identity()
+        projection = (pads - wrist) @ tcp.R[:, 2]
+        faces = pads[projection >= projection.max() - 0.25 * self.morphology.hand.pad_depth_m]
+        if len(faces) < 2:
+            return Transform.identity()
+        center = faces.mean(axis=0)
+        if (center - wrist) @ tcp.R[:, 2] <= 0:
+            return Transform.identity()
+        z = normalize(center - wrist)
+        x = normalize(np.cross(tcp.R[:, 1], z))
+        pad = Transform(center, np.column_stack((x, np.cross(z, x), z)))
+        return pad.inv() @ tcp
+
+    def _pinch_and_lift(
+        self, obs: RobotObservation, scene: SceneSnapshot, obj: PerceivedObject,
+        *, tool: bool, squeeze_m: float, clearance_z: float, max_steps: int,
+        insert_axis: np.ndarray | None = None,
+    ) -> Transform:
+        """Pinch the shaft or upper peg. Return the measured TCP *before* lifting."""
+        hand = self._tcp_hand
+        points = obj.points
+        horizontal = insert_axis is not None and abs(insert_axis[2]) < 0.5
+        coupled = not tool and self._coupled_jaw
+        q = self._arm_q(obs)
+        if len(points) < 3:
+            raise _MotionBlocked("insufficient_grasp_points")
+        # Select the straight end of a bent tool. Refit the shaft without
+        # the hook, then measure width locally at the grasp section.
+        if tool:
+            xy = points[:, :2] - obj.centroid[:2]
+            shaft = np.linalg.eigh(xy.T @ xy)[1][:, -1]
+            along = xy @ shaft
+            across = xy @ np.array([-shaft[1], shaft[0]])
+            lo, hi = np.percentile(along, [1, 99])
+            band = 0.25 * (hi - lo)
+            if np.ptp(across[along <= lo + band]) > np.ptp(across[along >= hi - band]):
+                along, lo, hi = -along, -hi, -lo
+                shaft = -shaft
+            body = xy[along <= hi - band]
+            if np.ptp(body @ shaft) > band:
+                body = body - body.mean(axis=0)
+                refined = np.linalg.eigh(body.T @ body)[1][:, -1]
+                shaft = refined if refined @ shaft >= 0 else -refined
+                along = xy @ shaft
+                lo, hi = np.percentile(along, [1, 99])
+                band = 0.25 * (hi - lo)
+            handle = lo + band
+            section = points[abs(along - handle) <= 0.45 * band]
+            points = section if len(section) >= 3 else points[along <= handle]
+            height = 0.5 * (scene.table_z_m + obj.bbox_max[2])
+        else:
+            # Pinch across the two observed faces, including rotated square pegs.
+            minor, major, w_min, w_max = self.grasp_synth._horizontal_obb_axes(points)
+            if not horizontal and w_max < 1.1 * w_min:
+                wrist = self.chain.forward_kinematics(q)[0]
+                major = max((minor, major), key=lambda axis: abs(axis @ wrist.R[:, 0]))
+            if horizontal and major @ insert_axis < 0:
+                major = -major
+            shaft = major[:2]
+            height = obj.bbox_min[2] + 0.70 * obj.height_m
+            if horizontal:
+                height = 0.5 * (scene.table_z_m + np.percentile(points[:, 2], 98))
+            elif coupled:
+                # A compliant transmission needs enough overlap to keep
+                # the peg between the pads throughout the lift.
+                top = np.percentile(points[:, 2], 98)
+                height = max(top - 0.75 * hand.pad_depth_m,
+                             scene.table_z_m + 0.55 * (top - scene.table_z_m))
+        x = np.r_[shaft, 0.]
+        down = np.array([0., 0., -1.])
+        rotation = np.column_stack((x, np.cross(down, x), down))
+        lo, hi = np.percentile(points @ rotation, [2, 98], axis=0)
+        center = rotation @ ((lo + hi) / 2)
+        if tool:
+            center[:2] += shaft * (handle - (center[:2] - obj.centroid[:2]) @ shaft)
+        elif horizontal:
+            # Leave the entering end exposed beyond the fingers. A short
+            # plug is gripped on the body, behind its narrower pins.
+            length = hi[0] - lo[0]
+            center -= x * length * (0.20 if length > 2 * (hi[1] - lo[1]) else 0.13)
+        center[2] = height
+        if not tool:
+            local = points[np.abs((points - center) @ x) <= 0.025]
+            # Some views return only the two end faces.
+            section = local if len(local) >= 3 else points
+            jaw = rotation[:, 1]
+            lo[1], hi[1] = np.percentile(section @ jaw, [5, 95])
+            center += jaw * (0.5 * (hi[1] + lo[1]) - center @ jaw)
+        width = float(hi[1] - lo[1])
+        if not hand.min_aperture_m < width <= hand.max_aperture_m:
+            raise _MotionBlocked("aperture_mismatch")
+        opened = min(width + 0.025, hand.max_aperture_m)
+        squeeze = max(squeeze_m, 0.014) if squeeze_m > 0 else 0.0
+        closed = max(hand.min_aperture_m, width - squeeze)
+        pregrasp_z = max(float(center[2]) + 0.08, float(obj.bbox_max[2]) + 0.075)
+        pregrasp_p = np.array([center[0], center[1], pregrasp_z], dtype=np.float64)
+        grasp = GraspCandidate(
+            Transform(center, rotation), Transform(pregrasp_p, rotation),
+            opened, closed, 0., 0., 0., 0., "top_pinch", object_id=obj.object_id,
+        )
+        if self.enable_collision_planning:
+            self._build_esdf(scene, obj.object_id)
+        pad_to_tcp = self._pad_to_tcp() if coupled else Transform.identity()
+        for candidate in self.runtime._jaw_orientations(grasp, q):
+            if coupled:
+                candidate = replace(candidate, pose=candidate.pose @ pad_to_tcp,
+                                    pregrasp_pose=candidate.pregrasp_pose @ pad_to_tcp)
+            ik = self._grasp_ik(candidate, q)
+            if ik is not None:
+                grasp = candidate
+                break
+        else:
+            raise _MotionBlocked("unreachable_grasp")
+
+        self._step_limit = max_steps
+        self._last_cmd_arm = None
+        ctx = self.runtime.ctx
+        previous_step = self.max_step_rad
+        try:
+            # Open in transit without sweeping through tall standing objects.
+            self.max_step_rad = max(previous_step, 0.24)
+            ctx.active_grasp = None
+            ctx.metadata.pop("active_tool", None)
+            if self.enable_collision_planning and float(obj.bbox_max[2] - scene.table_z_m) > 0.06:
+                self._build_esdf(scene, None)
+                if self.planner.state_clearance(ik[0], esdf=self.esdf) < 0.002:
+                    self._build_esdf(scene, obj.object_id)
+            obs, _, _ = self._plan_and_move(obs, ik[0], grip_width_m=opened)
+            if self.enable_collision_planning:
+                self._build_esdf(scene, obj.object_id)
+            if obs.gripper_width_m is not None and obs.gripper_width_m[0] < opened - 0.001:
+                obs = self._hold_grip(obs, opened, ticks=3)
+            obs, _ = self._move_cartesian_linear(
+                obs, grasp.pregrasp_pose, grasp.pose, grip_width_m=opened, n_waypoints=8,
+            )
+            obs = self._hold_grip(obs, closed)
+            gap = float(obs.gripper_width_m[0]) if obs.gripper_width_m is not None else closed
+            if obs.gripper_width_m is not None and gap <= closed + 0.0003:
+                # A free gripper can also reach a nonzero setpoint exactly.
+                # Test for physical opposition before lifting the workpiece.
+                obs = self._hold_grip(obs, hand.min_aperture_m, ticks=4)
+                gap = float(obs.gripper_width_m[0])
+                if gap <= hand.min_aperture_m + 0.002:
+                    raise _MotionBlocked("lost_grasp")
+                closed = min(closed, gap - 0.002)
+            tcp = self.chain.forward_kinematics(self._arm_q(obs), tcp_local=hand.tcp_at(gap))[0]
+            if np.linalg.norm(tcp.p - grasp.pose.p) > 0.015:
+                raise _MotionBlocked("grasp_stalled")
+            tip_below_tcp_m = tcp.p[2] - obj.bbox_min[2]
+            lift_z = max(tcp.p[2] + 0.08, clearance_z + tip_below_tcp_m)
+            lift = Transform(np.r_[tcp.p[:2], lift_z], tcp.R)
+            obs, _ = self._move_cartesian_linear(
+                obs, tcp, lift, grip_width_m=closed, phase="carry",
+                n_waypoints=math.ceil((lift.p[2] - tcp.p[2]) / 0.015),
+                settle_ticks=3,
+            )
+            if self.chain.forward_kinematics(self._arm_q(obs))[0].p[2] < lift.p[2] - 0.025:
+                raise _MotionBlocked("lift_stalled")
+            # A fully closed, unloaded jaw can otherwise mimic a perfect insertion.
+            if (obs.gripper_width_m is not None
+                    and obs.gripper_width_m[0] <= hand.min_aperture_m + 0.002):
+                raise _MotionBlocked("lost_grasp")
+        finally:
+            self.max_step_rad = previous_step
+            self._step_limit = None
+        ctx.active_grasp = replace(grasp, pose=tcp, close_width_m=closed)
+        ctx.target_object_id = obj.object_id
+        ctx.scene = scene
+        return tcp
+
+    def _insertion_pose(
+        self, center: np.ndarray, n_axis: np.ndarray, tcp: Transform,
+        peg: PerceivedObject | None, *, socket: PerceivedObject | None = None,
+        obs: RobotObservation | None = None, target_depth_m: float = 0.,
+        table_z_m: float | None = None,
+    ) -> Transform:
+        """Carry the tool's measured tip and shaft through each candidate wrist rotation."""
+        from rua.mating.controller import STANDOFF_M, _joint_layout, _mating_ik
+
+        n = normalize(n_axis)
+        if peg is None or abs(n[2]) >= 0.5:
+            pad_to_tcp = self._pad_to_tcp() if peg is not None else Transform.identity()
+            pad = tcp @ pad_to_tcp.inv()
+            pose = _vertical_insertion_pose(center, n, pad, peg)
+            if peg is None or socket is None:
+                return pose @ pad_to_tcp
+            # Even a small yaw error can block a square peg at a square rim.
+            # Match the nearest equivalent pair of faces before touching down.
+            _, edge, narrow, wide = self.grasp_synth._horizontal_obb_axes(peg.points)
+            _, rim, short, long = self.grasp_synth._horizontal_obb_axes(socket.points)
+            if wide <= 1.3 * narrow and long <= 1.3 * short:
+                yaw = math.atan2(np.cross(edge, rim)[2], edge @ rim)
+                yaw = math.remainder(yaw, math.pi / 2)
+                turn = rodrigues(n, math.copysign(1., n[2]) * yaw)
+                pose = Transform(pose.p, turn @ pose.R)
+            return pose @ pad_to_tcp
+
+        # The object was lying on the table. The jaw may have been reversed
+        # by the grasp IK, so derive the tool frame from the observed shaft.
+        down = np.array([0., 0., -1.])
+        _, shaft, _, _ = self.grasp_synth._horizontal_obb_axes(peg.points)
+        lo, hi = np.percentile(peg.points @ shaft, [0.5, 99.5])
+        along = (lo + hi) / 2 - tcp.p @ shaft
+        forward = along if abs(along) > 0.04 * (hi - lo) else shaft @ n
+        if forward < 0:
+            shaft, hi = -shaft, -lo
+        side = np.cross(down, shaft)
+        source = np.column_stack((shaft, side, down))
+        transverse = np.percentile(peg.points @ source[:, 1:], [5, 95], axis=0).mean(axis=0)
+        if table_z_m is not None:
+            # A tabletop camera often misses the underside entirely.
+            transverse[1] = -0.5 * (table_z_m + np.percentile(peg.points[:, 2], 98))
+        tip_tcp = tcp.inv().apply(source @ np.r_[hi, transverse])
+        jaw = normalize(np.cross(down, n))
+        aligned = np.column_stack((n, jaw, np.cross(n, jaw))) @ source.T @ tcp.R
+
+        if obs is None:
+            obs = self.hal.observe()
+        arm = _joint_layout(self.hal, self.morphology)[0]
+        width = obs.gripper_width_m
+        local = self.morphology.hand.tcp_at(float(width[0])) if width is not None else None
+        # Keep the first choice upright. Try the square symmetries before
+        # smaller rolls. Each candidate must work on one continuous IK branch.
+        for tilt in (0, 15, -15):
+            for roll in (0, 90, 180, 270):
+                rotation = rodrigues(n, math.radians(roll + tilt)) @ aligned
+                pose = Transform(center - rotation @ tip_tcp, rotation)
+                standoff = Transform(pose.p - STANDOFF_M * n, rotation)
+                q = _mating_ik(self.chain, standoff, obs.q[arm], local, restarts=3)
+                if q is None:
+                    continue
+                q = _mating_ik(self.chain, pose, q, local)
+                if q is None:
+                    continue
+                if target_depth_m > 0:
+                    seated = Transform(pose.p + target_depth_m * n, rotation)
+                    if _mating_ik(self.chain, seated, q, local) is None:
+                        continue
+                return pose
+        raise _MotionBlocked("ik_unreachable")
+
+    def _carry_peg(self, obs: RobotObservation, target: Transform, max_steps: int) -> None:
+        """Limit loaded transit speed for compliant tendon drives before settling."""
+        from rua.mating.controller import _mating_ik
+
+        hand = self.morphology.hand
+        gap = obs.gripper_width_m
+        local = hand.tcp_at(float(gap[0])) if gap is not None else None
+        start = self._arm_q(obs)
+        goal = _mating_ik(self.chain, target, start, local, restarts=3)
+        if goal is None:
+            raise _MotionBlocked("ik_unreachable")
+        tcp = self.chain.forward_kinematics(start, tcp_local=local)[0]
+        distance = float(np.linalg.norm(tcp.p - target.p))
+        limits = np.array([j.max_velocity for j in self.morphology.arm_joints]) / obs.control_hz
+        ticks = max(1, math.ceil(distance * obs.control_hz / 0.070),
+                    math.ceil(np.max(np.abs(goal - start) / np.minimum(limits, self.max_step_rad))))
+        for i in range(1, ticks + 1):
+            if self._steps >= max_steps:
+                raise _MotionBlocked("step_budget_exhausted")
+            obs, _ = self.step_hal(obs, start + (goal - start) * (i / ticks),
+                                   grip_width_m=hand.min_aperture_m, phase="carry")
+            if obs.gripper_width_m is not None and obs.gripper_width_m[0] <= hand.min_aperture_m + 0.002:
+                self.runtime.ctx.active_grasp = None
+                raise _MotionBlocked("lost_grasp")
+
+    def mate(
+        self,
+        peg_query: str = "red",
+        socket_query: str = "socket",
+        *,
+        insert_axis: Sequence[float] = (0.0, 0.0, -1.0),
+        target_depth_m: float = 0.032,
+        search_radius_m: float = 0.015,
+        spiral_pitch_m: float | None = None,
+        preload_m: float = 0.006,
+        chamfer_tilt_deg: float = 0.0,
+        squeeze_m: float = 0.004,
+        enable_spiral_search: bool = True,
+        enable_compliance: bool = True,
+        already_grasped: bool = False,
+        release_after: bool = True,
+        max_steps: int = 320,
+        scene: SceneSnapshot | None = None,
+        socket_entry: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> MatingTrace:
+        """Align the held peg tip with the observed rim and seat it under feedback.
+
+        For an externally held peg with no visible shaft or saved grasp, the
+        supplied robot TCP must already be at the tip in insertion orientation.
+        Pass the current RGB-D scene and its fitted (center, axis) when the
+        caller already resolved both IDs and localized the rim in that frame.
+        """
+        from rua.mating import (
+            CompliantMatingController,
+            estimate_socket_entry_from_cloud,
+        )
+        from rua.mating.controller import STANDOFF_M, _joint_layout
+
+        started = monotonic_ns()
+        self._steps = 0
+        obs = self.hal.observe()
+        ms = 0.
+        if scene is None:
+            scene, ms, _ = self.perceive(obs, build_esdf=False)
+        ctx = self.runtime.ctx
+        try:
+            peg_id = ""
+            if already_grasped:
+                held = ctx.active_grasp
+                if held is not None:
+                    # IDs can be reassigned on the next RGB-D reconstruction.
+                    # Retain the original object solely for the grasp offset.
+                    peg = self.runtime._resolve_object(held.object_id or ctx.target_object_id)
+                    tcp = held.pose
+                else:
+                    arm = _joint_layout(self.hal, self.morphology)[0]
+                    widths = obs.gripper_width_m
+                    local = self.morphology.hand.tcp_at(float(widths[0])) if widths is not None else None
+                    tcp = self.chain.forward_kinematics(obs.q[arm], tcp_local=local)[0]
+                    # Externally held tools may expose a TCP at the tip.
+                    peg = None
+                    if len(scene.objects) > 1:
+                        try:
+                            peg = self._select_object(scene, peg_query)
+                            peg_id = peg.object_id
+                        except LookupError:
+                            pass
+            else:
+                peg = self._select_object(scene, peg_query)
+                peg_id = peg.object_id
+            socket = _socket_object(scene, socket_query, peg_id, self.perceiver)
+            if socket_entry is None:
+                center, n_axis = estimate_socket_entry_from_cloud(
+                    socket.points, insert_axis_hint=np.asarray(insert_axis, dtype=float),
+                )
+            else:
+                center, n_axis = np.asarray(socket_entry[0]), normalize(socket_entry[1])
+            if not already_grasped:
+                side = abs(n_axis[2]) < 0.5
+                tcp = self._pinch_and_lift(
+                    obs, scene, peg, tool=False, squeeze_m=squeeze_m,
+                    clearance_z=center[2] if side else socket.bbox_max[2] + 0.045,
+                    max_steps=max_steps, insert_axis=normalize(np.asarray(insert_axis)),
+                )
+                obs = self._last_obs
+            if self._steps >= max_steps:
+                raise _MotionBlocked("step_budget_exhausted")
+            entry_pose = self._insertion_pose(
+                center, n_axis, tcp, peg, socket=socket, obs=obs, target_depth_m=target_depth_m,
+                table_z_m=None if already_grasped else scene.table_z_m,
+            )
+            if not already_grasped and self._coupled_jaw:
+                standoff = Transform(entry_pose.p - STANDOFF_M * n_axis, entry_pose.R)
+                self._carry_peg(obs, standoff, max_steps)
+        except (LookupError, _MotionBlocked, ValueError) as exc:
+            return MatingTrace(
+                False, self._steps, _ms(started) * 1e-3, False, 0, np.zeros(2), 0.,
+                reason=str(exc), timings_ms={"perceive": ms},
+            )
+        setup_ms = _ms(started)
+        trace = CompliantMatingController(self.chain, self.morphology).execute(
+            self.hal, entry_pose, insert_axis=n_axis, target_depth_m=target_depth_m,
+            search_radius_m=search_radius_m, spiral_pitch_m=spiral_pitch_m, preload_m=preload_m,
+            chamfer_tilt_deg=chamfer_tilt_deg, enable_spiral_search=enable_spiral_search,
+            enable_compliance=enable_compliance, release_after=release_after,
+            max_steps=max_steps - self._steps,
+        )
+        if (trace.success and release_after) or trace.reason == "lost_grasp":
+            ctx.active_grasp = None
+            ctx.attached_radius_m = 0.
+        return replace(
+            trace, steps=self._steps + trace.steps, total_s=_ms(started) * 1e-3,
+            timings_ms={"perceive": ms, "prepare": setup_ms - ms, **trace.timings_ms},
+        )
+
+    def push_object(
+        self,
+        object_query: str,
+        target_xy: Sequence[float],
+        *,
+        target_yaw: float | None = None,
+        mode: str = "push",
+        closed_loop: bool = True,
+        max_strokes: int = 6,
+        stroke_m: float = 0.09,
+        pos_tol_m: float = 0.035,
+        yaw_tol_rad: float = 0.25,
+        max_steps: int = 260,
+    ) -> PushTrace:
+        """Reacquire the requested object between planar strokes."""
+        from rua.nonprehensile import PlanarPushingController
+
+        return PlanarPushingController(self.chain, self.morphology).push_to_goal(
+            self.hal, self.perceiver, lambda scene: self._select_object(scene, object_query),
+            np.asarray(target_xy), target_yaw=target_yaw, mode=mode, closed_loop=closed_loop,
+            max_strokes=max_strokes, stroke_m=stroke_m, pos_tol_m=pos_tol_m,
+            yaw_tol_rad=yaw_tol_rad, max_steps=max_steps,
+        )
+
+    def use_tool(
+        self,
+        tool_query: str,
+        object_query: str,
+        target_xy: Sequence[float],
+        *,
+        mode: str = "tool_pull",
+        max_strokes: int = 6,
+        stroke_m: float = 0.09,
+        pos_tol_m: float = 0.04,
+        max_steps: int = 320,
+    ) -> PushTrace:
+        """Calibrate an observed tool in the grasp frame and move its tip."""
+        from rua.nonprehensile import PlanarPushingController, ToolFrameAdapter
+
+        started = monotonic_ns()
+        self._steps = 0
+        obs = self.hal.observe()
+        scene, ms, _ = self.perceive(obs, build_esdf=False)
+        try:
+            tool = self._select_object(scene, tool_query)
+            grasp = self._pinch_and_lift(
+                obs, scene, tool, tool=True, squeeze_m=0.004,
+                clearance_z=scene.table_z_m + 0.10, max_steps=max_steps,
+            )
+            spec = ToolFrameAdapter.estimate_from_object(tool, grasp)
+            # With only two end faces visible, the proximal PCA can fit a
+            # cross-section. Resolve that ambiguity using the measured ends.
+            if abs(spec.shaft_axis_tcp[0]) < 0.5:
+                local = grasp.inv().apply(tool.points)
+                x = local[:, 0]
+                span = np.ptp(x)
+                if span > 2 * np.max(np.ptp(local[:, 1:], axis=0)) and (
+                    np.minimum(x - x.min(), x.max() - x).max() < 0.1 * span
+                ):
+                    sign = 1. if x.max() > -x.min() else -1.
+                    far = local[sign * x > sign * (x.max() + x.min()) / 2]
+                    tip = far.mean(axis=0)
+                    shaft = np.array([sign, 0., 0.])
+                    y = np.array([0., 1., 0.])
+                    rotation = np.column_stack((y, np.cross(shaft, y), shaft))
+                    spec = replace(
+                        spec, T_tcp_to_tip=Transform(tip, rotation), shaft_axis_tcp=shaft,
+                        tip_radius_m=float(np.max(np.linalg.norm(far - tip, axis=1))),
+                        hook_offset_tcp=np.zeros(3),
+                    )
+            self.runtime.ctx.metadata["active_tool"] = spec
+            if self._steps >= max_steps:
+                raise _MotionBlocked("step_budget_exhausted")
+        except (LookupError, _MotionBlocked, ValueError) as exc:
+            return PushTrace(
+                False, self._steps, _ms(started) * 1e-3, mode, math.inf, math.inf,
+                reason=str(exc), timings_ms={"perceive": ms},
+            )
+        setup_ms = _ms(started)
+        trace = PlanarPushingController(self.chain, self.morphology).push_to_goal(
+            self.hal, self.perceiver, lambda scene: self._select_object(scene, object_query),
+            np.asarray(target_xy), tool_spec=spec, mode=mode, max_strokes=max_strokes,
+            stroke_m=stroke_m, pos_tol_m=pos_tol_m, max_steps=max_steps - self._steps,
+        )
+        return replace(
+            trace, steps=self._steps + trace.steps, total_s=_ms(started) * 1e-3,
+            timings_ms={"perceive": ms, "prepare": setup_ms - ms, **trace.timings_ms},
+        )
+
+    def upright_object(
+        self, object_query: str, *, squeeze_m: float = 0.005, max_steps: int = 220,
+    ) -> PushTrace:
+        """Stand a fallen object and recheck it in the next RGB-D view."""
+        from rua.nonprehensile import ExtrinsicUprightController
+
+        return ExtrinsicUprightController(self.chain, self.morphology).upright(
+            self.hal, self.perceiver, lambda scene: self._select_object(scene, object_query),
+            squeeze_m=squeeze_m, max_steps=max_steps,
+        )
+
+    def trace_surface(
+        self,
+        center_xy: Sequence[float],
+        span_xy: Sequence[float] = (0.14, 0.14),
+        *,
+        n_passes: int = 3,
+        preload_m: float = 0.004,
+        max_steps: int = 220,
+    ) -> PushTrace:
+        """Follow alternating rows against the observed support plane."""
+        from rua.nonprehensile import PlanarPushingController
+
+        started = monotonic_ns()
+        scene, ms, _ = self.perceive(self.hal.observe(), build_esdf=False)
+        trace = PlanarPushingController(self.chain, self.morphology).trace_surface(
+            self.hal, np.asarray(center_xy), np.asarray(span_xy), surface_z_m=scene.table_z_m,
+            n_passes=n_passes, preload_m=preload_m, max_steps=max_steps,
+        )
+        return replace(
+            trace, total_s=_ms(started) * 1e-3, timings_ms={"perceive": ms, **trace.timings_ms},
+        )
+
+
+UniversalManipulationEngine = UniversalGraspPlaceEngine

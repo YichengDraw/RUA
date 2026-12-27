@@ -9,13 +9,30 @@ from time import monotonic, sleep
 
 import numpy as np
 
-from rua.calibration import OnlineActuatorCalibrator, OnlineWiringWatcher, SelfCalibCamera
+from rua.calibration import (
+    OnlineActuatorCalibrator,
+    OnlineWiringWatcher,
+    SelfCalibCamera,
+)
 from rua.perception import estimate_table_plane, unproject_camera
-from rua.recovery import DisturbanceMonitor, MonitorConfig, RecoveryStrategy, SkillContext
+from rua.recovery import (
+    DisturbanceMonitor,
+    MonitorConfig,
+    RecoveryStrategy,
+    SkillContext,
+)
 from rua.types import ActuatorMap
+
 from .auditor import write_report
-from .baselines import (SCENES, OpenLoopWaypointBaseline, RUAFull, _TopDown, resolve_mjcf,
-                        run_mujoco, seeds)
+from .baselines import (
+    SCENES,
+    OpenLoopWaypointBaseline,
+    RUAFull,
+    _TopDown,
+    resolve_mjcf,
+    run_mujoco,
+    seeds,
+)
 
 
 def _identify_arm_live(sensor, n):
@@ -89,8 +106,13 @@ class _TrackedTarget:
 def calibration_views(sensor, engine):
     """One sweep of the Panda elbow and wrist, shared by all fixed cameras."""
     home = sensor.last.q.copy()
-    views = {c.name: dict(depth_frames=[], q_samples=[], intrinsics_init=c.intrinsics,
-                          extrinsics_init=c.extrinsics) for c in sensor.initial.cameras}
+    views = {
+        c.name: {
+            "depth_frames": [], "q_samples": [],
+            "intrinsics_init": c.intrinsics, "extrinsics_init": c.extrinsics,
+        }
+        for c in sensor.initial.cameras
+    }
     offsets = ((.25, .10, 0., -.16, 0., .22, 0.),
                (0., -.19, .18, .12, .21, -.13, 0.),
                (-.25, .12, -.10, -.12, -.21, .10, 0.),
@@ -132,8 +154,8 @@ class _UprightRelease:
             contact[2] = (grasp.pose.p[2] + candidate.support_z_m - snapshot.table_z_m
                           + kwargs.get("release_clearance_m", 0.004))
 
-            def vertical(pose):
-                return replace(pose, R=grasp.pose.R, p=pose.p - candidate.tcp_pose.p + contact)
+            def vertical(pose, origin=candidate.tcp_pose.p, target=contact):
+                return replace(pose, R=grasp.pose.R, p=pose.p - origin + target)
 
             result.append(replace(candidate, tcp_pose=vertical(candidate.tcp_pose),
                                   preplace_pose=vertical(candidate.preplace_pose),
@@ -209,8 +231,9 @@ class LiveTrial:
                 self.hal.bump_camera(rot_deg=(TILT_DEG, 0., 0.), pos_m=TRANSLATION_M,
                                      camera_name=camera.name)
         elif self.kind == "live_rewire":
-            perm = np.arange(len(obs.q))
-            signs = np.ones(len(obs.q))
+            # A tendon can drive both finger encoders through one actuator.
+            perm = np.arange(self.hal.actuator_count)
+            signs = np.ones(len(perm))
             i, j = 0, min(1, self.engine.morphology.dof - 1)
             perm[i], perm[j] = j, i
             signs[[i, j]] = -1.

@@ -1,17 +1,17 @@
 """Zero-privilege MuJoCo RobotHAL with procedural tabletop scenes and live disturbances.
 
-Loads any MJCF robot XML or MjSpec, programmatically attaches diverse 3D scenes
-(tabletop, clutter, shelf, bin, divider), renders realistic noisy RGB-D frames
+Loads any MJCF robot XML or MjSpec, programmatically attaches tabletop objects,
+mechanisms and assembly fixtures, renders realistic noisy RGB-D frames
 in standard OpenCV conventions (+X right, +Y down, +Z forward), and supports
 zero-privilege motor wiring scrambles, camera knocks, and live physics impulses.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
 import math
 import os
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -28,7 +28,19 @@ from rua.sim.noise import DepthNoiseConfig, RealisticDepthNoise
 from rua.types import normalize, rodrigues
 
 _GL_TO_CV = np.diag([1.0, -1.0, -1.0])
-_VALID_SCENE_TYPES = ("tabletop", "clutter", "shelf", "bin", "divider")
+_MANIPULATION_SCENES = (
+    "articulated_drawer", "articulated_door", "articulated_valve",
+    "mating_peg", "nonprehensile_push", "nonprehensile_tool",
+    "nonprehensile_upright", "workshop",
+)
+_VALID_SCENE_TYPES = ("tabletop", "clutter", "shelf", "bin", "divider", *_MANIPULATION_SCENES)
+_HANDLE_RGBA = (0.88, 0.30, 0.14, 1.0)
+_PEG_RGBA = (0.90, 0.12, 0.09, 1.0)
+_PEG_HALF_WIDTH = 0.014
+
+
+def _yaw_quat(yaw: float) -> list[float]:
+    return [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]
 
 
 def gl_to_cv_extrinsics(pos: np.ndarray, xmat: np.ndarray) -> np.ndarray:
@@ -200,8 +212,12 @@ def _add_box_object(
     half_extents: Sequence[float],
     rgba: Sequence[float],
     mass: float = 0.14,
+    *,
+    yaw: float = 0.0,
 ) -> None:
     body = _add_free_body(spec, name, pos)
+    if yaw:
+        body.quat = _yaw_quat(yaw)
     body.add_geom(
         name=f"{name}_geom",
         type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -430,18 +446,142 @@ def _add_static_box(
     *,
     collision: bool = True,
 ) -> None:
-    kwargs: dict[str, Any] = dict(
-        name=name,
-        type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=list(map(float, pos)),
-        size=list(map(float, half_extents)),
-        rgba=list(map(float, rgba)),
-        friction=[0.85, 0.01, 0.002],
-    )
+    kwargs: dict[str, Any] = {
+        "name": name,
+        "type": mujoco.mjtGeom.mjGEOM_BOX,
+        "pos": list(map(float, pos)),
+        "size": list(map(float, half_extents)),
+        "rgba": list(map(float, rgba)),
+        "friction": [0.85, 0.01, 0.002],
+    }
     if not collision:
         kwargs["contype"] = 0
         kwargs["conaffinity"] = 0
     spec.worldbody.add_geom(**kwargs)
+
+
+def _part_box(
+    mj: Any, body: Any, name: str, pos: Sequence[float], size: Sequence[float],
+    rgba: Sequence[float], *, density: float = 550.0,
+) -> None:
+    """One solid part of a compound body, in its local frame (box half-sizes)."""
+    body.add_geom(
+        name=name, type=mj.mjtGeom.mjGEOM_BOX, pos=pos, size=size, rgba=rgba,
+        density=density, condim=4, friction=[1.0, 0.01, 0.002],
+        solref=[0.004, 1.0], solimp=[0.95, 0.99, 0.001, 0.5, 2.0],
+    )
+
+
+def _hinge(
+    mj: Any, spec: Any, body: Any, limits_rad: tuple[float, float],
+    damping: float, frictionloss: float,
+) -> None:
+    # The host robot's compiler controls angle units in MjSpec, including limits.
+    limits = np.degrees(limits_rad) if spec.compiler.degree else limits_rad
+    body.add_joint(
+        name=f"{body.name}_hinge", type=mj.mjtJoint.mjJNT_HINGE,
+        axis=[0, 0, 1], limited=True, range=limits,
+        damping=damping, frictionloss=frictionloss,
+    )
+
+
+def _cabinet_handle(mj: Any, panel: Any, name: str, pos: Sequence[float], *, vertical: bool) -> None:
+    """Offset the bar centre 45 mm from the panel, leaving space behind it for a finger."""
+    handle = panel.add_body(name=name, pos=pos)
+    half = [0.009, 0.009, 0.045] if vertical else [0.009, 0.050, 0.009]
+    _part_box(mj, handle, f"{name}_bar", [0, 0, 0], half, _HANDLE_RGBA)
+    for side in (-1, 1):
+        mount = [0.027, 0, side * 0.039] if vertical else [0.027, side * 0.044, 0]
+        _part_box(mj, handle, f"{name}_mount_{side}", mount,
+                  [0.018, 0.006, 0.006], [0.22, 0.20, 0.17, 1])
+
+
+def _add_cabinet(
+    mj: Any, spec: Any, pos: Sequence[float], yaw: float, *,
+    hinge_side: int | None = None, workshop: bool = False,
+) -> None:
+    """An open-front carcass with a hinged panel or a sliding open-top tray."""
+    case = spec.worldbody.add_body(name="cabinet", pos=pos, quat=_yaw_quat(yaw))
+    wood = [0.43, 0.29, 0.17, 1]
+    panel = [0.61, 0.43, 0.27, 1]
+    for side in (-1, 1):
+        _part_box(mj, case, f"cabinet_side_{side}", [-0.005, side * 0.109, 0.12],
+                  [0.075, 0.006, 0.12], wood)
+    _part_box(mj, case, "cabinet_back", [0.064, 0, 0.12], [0.006, 0.103, 0.108], wood)
+    _part_box(mj, case, "cabinet_roof", [-0.005, 0, 0.234], [0.075, 0.103, 0.006], wood)
+    _part_box(mj, case, "cabinet_base", [-0.005, 0, 0.006], [0.075, 0.103, 0.006], wood)
+
+    # The panel's back face is 4 mm in front of the frame. A hinge on its
+    # outer edge keeps the full 200 mm panel clear throughout the outward arc.
+    front_x = -0.096
+    if hinge_side is not None:
+        door = case.add_body(name="art_door", pos=[front_x, hinge_side * 0.10, 0.12])
+        limits = (-1.55, 0.0) if hinge_side > 0 else (0.0, 1.55)
+        _hinge(mj, spec, door, limits, damping=1.8, frictionloss=0.4)
+        _part_box(mj, door, "door_panel", [0.006, -hinge_side * 0.10, 0],
+                  [0.006, 0.10, 0.102], panel)
+        handle_y = -hinge_side * math.sqrt(0.165**2 - 0.045**2)
+        _cabinet_handle(mj, door, "handle_door", [-0.045, handle_y, 0], vertical=True)
+        return
+
+    drawer = case.add_body(name="art_drawer")
+    drawer.add_joint(
+        name="art_drawer_slide", type=mj.mjtJoint.mjJNT_SLIDE, axis=[-1, 0, 0],
+        limited=True, range=[0, 0.22 if workshop else 0.24], damping=3.5, frictionloss=0.8,
+    )
+    floor_z = 0.070
+    _part_box(mj, drawer, "drawer_front", [front_x + 0.006, 0, 0.14],
+              [0.006, 0.10, 0.082], panel)
+    _part_box(mj, drawer, "drawer_floor", [-0.016, 0, floor_z - 0.006],
+              [0.068, 0.094, 0.006], panel)
+    _part_box(mj, drawer, "drawer_back", [0.046, 0, floor_z + 0.03],
+              [0.006, 0.094, 0.03], wood)
+    for side in (-1, 1):
+        _part_box(mj, drawer, f"drawer_side_{side}", [-0.022, side * 0.088, floor_z + 0.03],
+                  [0.062, 0.006, 0.03], wood)
+    _cabinet_handle(mj, drawer, "handle_drawer", [front_x - 0.045, 0, 0.11], vertical=False)
+
+    if workshop:
+        # A free joint belongs to the world. Only friction carries the peg.
+        # Its top starts at 156 mm, below the roof underside at 228 mm.
+        peg_pos = [pos[0] - 0.016 * math.cos(yaw), pos[1] - 0.016 * math.sin(yaw),
+                   pos[2] + floor_z + 0.044]
+        _add_box_object(mj, spec, "obj_peg_red", peg_pos,
+                        [_PEG_HALF_WIDTH, _PEG_HALF_WIDTH, 0.042], _PEG_RGBA, 0.09, yaw=yaw)
+
+
+def _add_valve(mj: Any, spec: Any, pos: Sequence[float], yaw: float) -> None:
+    base = spec.worldbody.add_body(name="valve_pedestal", pos=pos)
+    base.add_geom(name="pedestal", type=mj.mjtGeom.mjGEOM_CYLINDER, size=[0.048, 0.045, 0],
+                  pos=[0, 0, 0.045], rgba=[0.15, 0.18, 0.21, 1])
+    lever = base.add_body(name="art_valve", pos=[0, 0, 0.092], quat=_yaw_quat(yaw))
+    _hinge(mj, spec, lever, (-1.8, 1.8), damping=1.2, frictionloss=0.3)
+    _part_box(mj, lever, "valve_lever", [0.045, 0, 0.01],
+              [0.055, 0.014, 0.01], [0.34, 0.39, 0.45, 1], density=2700)
+    knob = lever.add_body(name="handle_valve", pos=[0.095, 0, 0.0475])
+    knob.add_geom(name="handle_valve_knob", type=mj.mjtGeom.mjGEOM_CYLINDER,
+                  size=[0.011, 0.0275, 0], rgba=_HANDLE_RGBA, mass=0.06, condim=4,
+                  friction=[1, 0.01, 0.002], solref=[0.004, 1.0])
+
+
+def _add_socket(
+    mj: Any, spec: Any, pos: Sequence[float], yaw: float, clearance: float, depth: float,
+) -> None:
+    """Four flush, solid walls leave a square bore down to the dark 10 mm base."""
+    block = spec.worldbody.add_body(name="socket_block", pos=pos, quat=_yaw_quat(yaw))
+    inner = _PEG_HALF_WIDTH + clearance
+    outer = max(0.045, inner + 0.015)
+    _part_box(mj, block, "socket_floor", [0, 0, 0.005],
+              [outer, outer, 0.005], [0.10, 0.13, 0.18, 1], density=2700)
+    rim = [0.24, 0.30, 0.38, 1]
+    half = (outer - inner) / 2
+    z = 0.010 + depth / 2
+    for side in (-1, 1):
+        offset = side * (inner + half)
+        _part_box(mj, block, f"socket_x_{side}", [offset, 0, z],
+                  [half, outer, depth / 2], rim, density=2700)
+        _part_box(mj, block, f"socket_y_{side}", [0, offset, z],
+                  [inner, half, depth / 2], rim, density=2700)
 
 
 def _attach_procedural_scene(
@@ -457,6 +597,7 @@ def _attach_procedural_scene(
     camera_width: int,
     camera_height: int,
     seed: int | None,
+    mating_clearance_m: float = 0.0015,
 ) -> list[str]:
     """Attach workbench, obstacles, diverse 3D objects, and RGB-D cameras onto an MjSpec."""
     if scene_type not in _VALID_SCENE_TYPES:
@@ -469,6 +610,9 @@ def _attach_procedural_scene(
     sx, sy = float(table_size_xy[0]), float(table_size_xy[1])
     table_half_h = 0.025
     z0 = float(table_top_z)
+    manipulation = scene_type in _MANIPULATION_SCENES
+    if manipulation:
+        spec.option.timestep = 0.002
 
     # Ensure sufficient offscreen framebuffer size for requested camera resolution.
     if hasattr(spec, "visual") and hasattr(spec.visual, "global_"):
@@ -477,12 +621,16 @@ def _attach_procedural_scene(
 
     # Add a clean studio light if the bare robot MJCF defines no lights.
     if not getattr(spec, "lights", []):
+        if manipulation:
+            # Avoid a white specular patch over the work area in the overhead RGB.
+            spec.visual.headlight.specular = [0.0] * 3
+            spec.visual.headlight.diffuse = [0.54] * 3
         spec.worldbody.add_light(
             name="rua_studio_key",
             pos=[tx - 0.4, ty - 0.5, z0 + 1.8],
             dir=[0.25, 0.30, -1.0],
-            diffuse=[0.85, 0.85, 0.85],
-            specular=[0.2, 0.2, 0.2],
+            diffuse=[0.66 if manipulation else 0.85] * 3,
+            specular=[0.05 if manipulation else 0.2] * 3,
         )
 
     # Add tabletop workbench.
@@ -502,6 +650,9 @@ def _attach_procedural_scene(
             return (0.0, 0.0)
         off = rng.uniform(-scale, scale, size=2)
         return (float(off[0]), float(off[1]))
+
+    def _yaw(degrees: float) -> float:
+        return math.radians(rng.uniform(-degrees, degrees)) if seed is not None else 0.0
 
     if scene_type == "tabletop":
         dx, dy = _jitter(0.02)
@@ -727,10 +878,84 @@ def _attach_procedural_scene(
         )
         spawned_objects.extend(["obj_div_box", "obj_div_bottle"])
 
+    elif scene_type in ("articulated_drawer", "articulated_door", "workshop"):
+        workshop = scene_type == "workshop"
+        dx, dy = _jitter(0.008 if workshop else 0.014)
+        if scene_type == "articulated_door":
+            hinge_side = 1 if (seed or 0) % 2 == 0 else -1
+            _add_cabinet(mujoco, spec, [tx + 0.16 + dx, ty + dy, z0], _yaw(10),
+                         hinge_side=hinge_side)
+        else:
+            # Keep the adjacent socket accessible even at full drawer travel.
+            x, y = (0.17, -0.06) if workshop else (0.16, 0.0)
+            _add_cabinet(mujoco, spec, [tx + x + dx, ty + y + dy, z0],
+                         _yaw(8 if workshop else 14), workshop=workshop)
+            if workshop:
+                spawned_objects.append("obj_peg_red")
+
+    elif scene_type == "articulated_valve":
+        dx, dy = _jitter(0.02)
+        _add_valve(mujoco, spec, [tx + 0.04 + dx, ty + dy, z0], _yaw(25))
+
+    elif scene_type == "mating_peg":
+        dx, dy = _jitter(0.02)
+        _add_box_object(
+            mujoco, spec, "obj_peg_red", [tx - 0.10 + dx, ty - 0.13 + dy, z0 + 0.046],
+            [_PEG_HALF_WIDTH, _PEG_HALF_WIDTH, 0.046], _PEG_RGBA, mass=0.10,
+        )
+        spawned_objects.append("obj_peg_red")
+
+    elif scene_type == "nonprehensile_push":
+        dx, dy = _jitter(0.02)
+        _add_box_object(
+            mujoco, spec, "obj_slab_blue", [tx - 0.10 + dx, ty - 0.10 + dy, z0 + 0.024],
+            [0.075, 0.055, 0.024], [0.12, 0.36, 0.85, 1], mass=0.32, yaw=_yaw(20),
+        )
+        spawned_objects.append("obj_slab_blue")
+
+    elif scene_type == "nonprehensile_tool":
+        dx, dy = _jitter(0.02)
+        tool = _add_free_body(spec, "obj_tool_yellow", [tx - 0.08 + dx, ty - 0.12 + dy, z0 + 0.013])
+        yellow = [0.98, 0.78, 0.08, 1]
+        _part_box(mujoco, tool, "tool_shaft", [0, 0, 0], [0.105, 0.010, 0.010], yellow,
+                  density=1200)
+        _part_box(mujoco, tool, "tool_prong", [0.095, 0.0475, 0], [0.010, 0.0375, 0.010],
+                  yellow, density=1200)
+        dx, dy = _jitter(0.02)
+        _add_box_object(
+            mujoco, spec, "obj_puck_red", [tx + 0.22 + dx, ty + 0.06 + dy, z0 + 0.022],
+            [0.026, 0.026, 0.022], _PEG_RGBA, mass=0.08,
+        )
+        spawned_objects.extend(["obj_tool_yellow", "obj_puck_red"])
+
+    elif scene_type == "nonprehensile_upright":
+        dx, dy = _jitter(0.02)
+        _add_box_object(
+            mujoco, spec, "obj_peg_green", [tx - 0.02 + dx, ty + dy, z0 + 0.016],
+            [0.065, 0.016, 0.016], [0.14, 0.76, 0.26, 1], mass=0.10, yaw=_yaw(40),
+        )
+        spawned_objects.append("obj_peg_green")
+
+    if scene_type in ("mating_peg", "workshop"):
+        dx, dy = _jitter(0.022)
+        x, y, gap, depth = ((-0.04, 0.17, 0.0016, 0.044) if scene_type == "workshop"
+                            else (0.04, 0.13, mating_clearance_m, 0.045))
+        _add_socket(mujoco, spec, [tx + x + dx, ty + y + dy, z0], _yaw(12), gap, depth)
+
+    if scene_type in ("nonprehensile_push", "nonprehensile_tool"):
+        if scene_type == "nonprehensile_push":
+            x, y, w, h = 0.08, 0.12, 0.085, 0.065
+        else:
+            x, y, w, h = 0.02, 0.06, 0.045, 0.045
+        _add_static_box(mujoco, spec, "rua_target_zone", [tx + x, ty + y, z0 + 0.0005],
+                        [w, h, 0.0005], [0.14, 0.80, 0.25, 0.60], collision=False)
+
     # Attach fixed overhead and oblique side cameras if not already present.
     existing_cams = {cam.name for cam in getattr(spec, "cameras", [])}
+    # The overhead view sees down the socket. View the cabinet from its open
+    # (-X) side so the roof never hides the bar or the extended tray.
     if "overhead" not in existing_cams:
-        overhead_pos = [tx, ty, z0 + 0.95]
+        overhead_pos = [tx, ty, z0 + (0.76 if manipulation else 0.95)]
         spec.worldbody.add_camera(
             name="overhead",
             pos=overhead_pos,
@@ -738,11 +963,13 @@ def _attach_procedural_scene(
             fovy=52.0,
         )
     if "side" not in existing_cams:
-        side_pos = [tx + 0.62, ty - 0.52, z0 + 0.58]
+        side_pos = ([tx - 0.32, ty - 0.39, z0 + 0.685] if manipulation
+                    else [tx + 0.62, ty - 0.52, z0 + 0.58])
+        aim = [tx, ty, z0 + (0.065 if manipulation else 0.10)]
         spec.worldbody.add_camera(
             name="side",
             pos=side_pos,
-            quat=lookat_quat(side_pos, [tx, ty, z0 + 0.10]).tolist(),
+            quat=lookat_quat(side_pos, aim).tolist(),
             fovy=50.0,
         )
 
@@ -779,8 +1006,30 @@ def _aperture(q: np.ndarray, samples: np.ndarray, gaps: np.ndarray) -> float:
     return float(gaps[i] + u[i] * (gaps[i + 1] - gaps[i]))
 
 
+def _stiffen_gripper_tendons(model: Any, cables: np.ndarray, gripper_ids: Sequence[int]) -> None:
+    """Raise weak position springs without changing the target stroke or force limits."""
+    for a in cables:
+        if a not in gripper_ids or not model.actuator_forcelimited[a]:
+            continue
+        bias = model.actuator_biasprm[a]
+        if bias[1] >= 0:
+            continue
+        lo, hi = model.actuator_ctrlrange[a]
+        stroke = abs(model.actuator_gainprm[a, 0] / bias[1]) * (hi - lo)
+        spring_force = abs(bias[1]) * stroke
+        rated_force = min(abs(model.actuator_forcerange[a]))
+        if 0 < spring_force < 0.25 * rated_force:
+            scale = min(20.0, 0.60 * rated_force / spring_force)
+            model.actuator_gainprm[a, 0] *= scale
+            bias[1:3] *= scale
+
+
 class MuJoCoHAL:
-    """Zero-privilege MuJoCo RobotHAL with realistic RGB-D noise and live disturbances."""
+    """Zero-privilege MuJoCo RobotHAL with realistic RGB-D noise and live disturbances.
+
+    For mating_peg, mating_clearance_m is the gap on each side of an aligned peg.
+    The workshop socket has its own fixed 1.6 mm gap.
+    """
 
     def __init__(
         self,
@@ -791,6 +1040,7 @@ class MuJoCoHAL:
         table_center_xy: tuple[float, float] | None = None,
         table_top_z: float | None = None,
         table_size_xy: tuple[float, float] = (0.55, 0.70),
+        mating_clearance_m: float = 0.0015,
         camera_names: Sequence[str] | None = None,
         camera_width: int = 320,
         camera_height: int = 240,
@@ -815,6 +1065,8 @@ class MuJoCoHAL:
             raise ValueError(f"control_hz must be positive, got {control_hz!r}")
         if camera_width <= 0 or camera_height <= 0:
             raise ValueError("camera_width and camera_height must be positive")
+        if not math.isfinite(mating_clearance_m) or mating_clearance_m < 0:
+            raise ValueError("mating_clearance_m must be finite and nonnegative")
         if scene_type is not None and scene_type not in _VALID_SCENE_TYPES:
             raise ValueError(
                 f"scene_type must be one of {_VALID_SCENE_TYPES} or None, got {scene_type!r}"
@@ -823,9 +1075,12 @@ class MuJoCoHAL:
         self._model_source = model_source
         self._scene_type = scene_type
         self._attach_scene = bool(attach_scene and scene_type is not None)
+        self._manipulation_scene = self._attach_scene and scene_type in _MANIPULATION_SCENES
+        self._scene_seed = seed
         self._table_center_xy = table_center_xy
         self._table_top_z = table_top_z
         self._table_size_xy = (float(table_size_xy[0]), float(table_size_xy[1]))
+        self._mating_clearance_m = float(mating_clearance_m)
         self._requested_cameras = tuple(camera_names) if camera_names is not None else None
         self._camera_width = int(camera_width)
         self._camera_height = int(camera_height)
@@ -915,7 +1170,8 @@ class MuJoCoHAL:
             else:
                 spec = mj.MjSpec.from_file(src_str)
         elif hasattr(src, "compile") and hasattr(src, "worldbody"):
-            spec = src
+            # Preserve the robot-only source for a later seeded layout change.
+            spec = src.copy() if self._manipulation_scene else src
         elif hasattr(src, "njnt") and hasattr(src, "nq") and not self._attach_scene:
             precompiled_model = src
         else:
@@ -951,10 +1207,12 @@ class MuJoCoHAL:
                 self._table_center_xy = (float(mount[0] + 0.52), float(mount[1]))
 
         spawned_names: list[str] = []
+        scene_joint_start = 0
         if precompiled_model is not None:
             model = precompiled_model
         else:
             if self._attach_scene and self._scene_type is not None:
+                scene_joint_start = len(spec.joints)
                 spawned_names = _attach_procedural_scene(
                     mj,
                     spec,
@@ -962,6 +1220,7 @@ class MuJoCoHAL:
                     table_center_xy=self._table_center_xy,
                     table_top_z=self._table_top_z,
                     table_size_xy=self._table_size_xy,
+                    mating_clearance_m=self._mating_clearance_m,
                     add_wrist_camera=self._add_wrist_camera,
                     wrist_body_name=self._wrist_body_name,
                     camera_width=self._camera_width,
@@ -997,16 +1256,26 @@ class MuJoCoHAL:
                         start = model.jnt_qposadr[joint]
                         model.key_qpos[:, start : start + 7] = model.qpos0[start : start + 7]
 
-        # Discover robot 1-DoF joints (strictly excluding 7-DoF object freejoints).
+        # A drawer or hinge is a passive scene joint. It must never be wired
+        # to an encoder, counted as an arm or moved by the reset pose search.
+        self._articulation_joint_ids = {
+            j: model.joint(j).name for j in range(scene_joint_start, model.njnt)
+            if model.joint(j).name.startswith("art_")
+            and int(model.jnt_type[j]) in (mj.mjtJoint.mjJNT_HINGE, mj.mjtJoint.mjJNT_SLIDE)
+        }
         self._robot_joint_ids = []
         if self._robot_joint_names is not None:
             for jname in self._robot_joint_names:
                 jid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, jname)
                 if jid < 0:
                     raise ValueError(f"Unknown robot joint {jname!r}")
+                if jid in self._articulation_joint_ids:
+                    raise ValueError(f"Scene joint {jname!r} is not a robot joint")
                 self._robot_joint_ids.append(int(jid))
         else:
             for jid in range(model.njnt):
+                if jid in self._articulation_joint_ids:
+                    continue
                 jtype = int(model.jnt_type[jid])
                 if jtype in (mj.mjtJoint.mjJNT_HINGE, mj.mjtJoint.mjJNT_SLIDE):
                     self._robot_joint_ids.append(int(jid))
@@ -1024,17 +1293,23 @@ class MuJoCoHAL:
         )
 
         from rua.morphology.analyzer import (
-            MorphologyAnalyzer, _mjcf_hand_actuators, _mjcf_partitions,
+            MorphologyAnalyzer,
+            _mjcf_hand_actuators,
+            _mjcf_partitions,
         )
 
         routes = _mjcf_partitions(model)
-        self._wrist_ids = [b for arm, _, b in routes if arm]
-        hand_ids = {j for _, digits, _ in routes for j in digits}
+        robot_routes = [i for i, (arm, digits, _) in enumerate(routes)
+                        if self._articulation_joint_ids.keys().isdisjoint(arm + digits)]
+        self._wrist_ids = [routes[i][2] for i in robot_routes if routes[i][0]]
+        hand_ids = {j for i in robot_routes for j in routes[i][1]}
         if self._gripper_joint_names is not None:
             hand_ids = {int(mj.mj_name2id(model, mj.mjtObj.mjOBJ_JOINT, name))
                         for name in self._gripper_joint_names}
             if -1 in hand_ids:
                 raise ValueError("Unknown gripper joint")
+            if hand_ids.intersection(self._articulation_joint_ids):
+                raise ValueError("Scene joints cannot be gripper joints")
         self._gripper_joint_local_idx = [
             i for i, j in enumerate(self._robot_joint_ids) if j in hand_ids
         ]
@@ -1049,8 +1324,9 @@ class MuJoCoHAL:
         self._hands = []
         self._jaw_geoms = []
         self._morphologies = []
-        if any(h for _, h, _ in routes):
-            self._morphologies = MorphologyAnalyzer.from_mjcf(model)
+        if any(routes[i][1] for i in robot_routes):
+            morphologies = MorphologyAnalyzer.from_mjcf(model)
+            self._morphologies = [morphologies[i] for i in robot_routes]
             for robot in self._morphologies:
                 hand = robot.hand
                 ids = list(hand.hand_joint_indices)
@@ -1061,17 +1337,17 @@ class MuJoCoHAL:
                     patches = robot.metadata.get("jaw_patches")
                     self._jaw_geoms.append(tuple(g for _, g in patches) if patches else None)
 
-        # Track free-joint object bodies ONLY for read-only _ground_truth_audit().
+        # Track free objects and rigidly attached handle frames for external audit.
         self._tracked_object_body_ids = {}
         for jid in range(model.njnt):
             if int(model.jnt_type[jid]) == mj.mjtJoint.mjJNT_FREE:
                 bid = int(model.jnt_bodyid[jid])
                 bname = mj.mj_id2name(model, mj.mjtObj.mjOBJ_BODY, bid) or f"body_{bid}"
                 self._tracked_object_body_ids[bname] = bid
-        for bname in spawned_names:
-            bid = mj.mj_name2id(model, mj.mjtObj.mjOBJ_BODY, bname)
-            if bid >= 0:
-                self._tracked_object_body_ids[bname] = int(bid)
+        for bid in range(1, model.nbody):
+            bname = model.body(bid).name
+            if bname.startswith(("handle_", "obj_")):
+                self._tracked_object_body_ids[bname] = bid
 
         # Discover cameras and cache original poses for clean reset & bump_camera().
         self._camera_ids = []
@@ -1098,6 +1374,9 @@ class MuJoCoHAL:
                 cname = mj.mj_id2name(model, mj.mjtObj.mjOBJ_CAMERA, cid) or f"cam_{cid}"
                 self._camera_ids.append((cname, int(cid)))
 
+        # Tune the compiled model before caching the drive gains and biases.
+        self._cables = np.flatnonzero(model.actuator_trntype == mj.mjtTrn.mjTRN_TENDON)
+        _stiffen_gripper_tendons(model, self._cables, self._gripper_actuator_ids)
         self._prepare_drives()
         self._auto_home_q = None
         if self._home_q_cfg is None:
@@ -1168,7 +1447,6 @@ class MuJoCoHAL:
                 if j in local:
                     self._drive_joint[a], self._drive_local[a] = j, local[j]
         self._direct = np.flatnonzero(self._drive_local >= 0)
-        self._cables = np.flatnonzero(m.actuator_trntype == mj.mjtTrn.mjTRN_TENDON)
         self._cable_data = mj.MjData(m) if self._cables.size else None
 
         self._gear = m.actuator_gear[:, 0]
@@ -1350,7 +1628,10 @@ class MuJoCoHAL:
             pairs = [pair for pair in self._jaw_geoms if pair and
                      any(m.geom_bodyid[g] in bodies for g in pair)]
 
-            def score(q: np.ndarray) -> tuple[float, float]:
+            def score(
+                q: np.ndarray, *, qids=qids, bodies=bodies, pairs=pairs, q_open=q_open,
+                weights=weights,
+            ) -> tuple[float, float]:
                 d.qpos[qids] = q
                 mj.mj_forward(m, d)
                 pen = 0.
@@ -1517,7 +1798,7 @@ class MuJoCoHAL:
     def _build_observation(
         self, *, render_cameras: bool = True, at_reset: bool = False
     ) -> RobotObservation:
-        ts_ns = int(round(float(self._data.time) * 1e9))
+        ts_ns = round(float(self._data.time) * 1e9)
         q = self._data.qpos[self._robot_qpos_adr].astype(np.float64, copy=True)
         dq = self._data.qvel[self._robot_dof_adr].astype(np.float64, copy=True)
         effort = self._data.qfrc_actuator[self._robot_dof_adr].astype(np.float64, copy=True)
@@ -1576,12 +1857,10 @@ class MuJoCoHAL:
         for i in range(int(data.ncon)):
             con = data.contact[i]
             pen = max(0.0, -float(con.dist))
-            if pen > max_pen:
-                max_pen = pen
+            max_pen = max(max_pen, pen)
             mj.mj_contactForce(model, data, i, wrench)
             f_mag = float(np.linalg.norm(wrench[:3]))
-            if f_mag > max_force:
-                max_force = f_mag
+            max_force = max(max_force, f_mag)
         return max_force, max_pen
 
     def reset(
@@ -1589,8 +1868,9 @@ class MuJoCoHAL:
     ) -> RobotObservation:
         """Restore the ready posture and its initial noisy camera sample.
 
-        Pass a seed to acquire a new reproducible initial sample. For a fresh
-        reading at any time, including right after reset, call observe().
+        A different seed also regenerates the mechanism, mating, tool or
+        workshop layout. With no seed the current layout is restored.
+        For a fresh reading at any time, call observe().
         """
         with self._lock:
             self._check_open()
@@ -1598,6 +1878,9 @@ class MuJoCoHAL:
                 self._rng = np.random.default_rng(seed)
                 self._noise.reseed(seed)
                 self._initial_frames = None
+                if self._manipulation_scene and seed != self._scene_seed:
+                    self._compile_model(seed=seed)
+                    self._scene_seed = seed
 
             # Restore original unbumped camera poses.
             for _, cid in self._camera_ids:
@@ -1745,7 +2028,7 @@ class MuJoCoHAL:
                     self._drop_open_ctrl = None
 
             dt = float(self._model.opt.timestep)
-            n_substeps = max(1, int(round(1.0 / (self._control_hz * dt))))
+            n_substeps = max(1, round(1.0 / (self._control_hz * dt)))
             step_max_f = step_max_pen = 0.
             for _ in range(n_substeps):
                 self._drive_controls(target)
@@ -1760,16 +2043,17 @@ class MuJoCoHAL:
 
                 self._mj.mj_step(self._model, self._data)
                 sub_f, sub_pen = self._sample_substep_contacts()
-                if sub_f > step_max_f:
-                    step_max_f = sub_f
-                if sub_pen > step_max_pen:
-                    step_max_pen = sub_pen
+                step_max_f = max(step_max_f, sub_f)
+                step_max_pen = max(step_max_pen, sub_pen)
 
             self._data.xfrc_applied[:] = 0.0
-            # mj_step integrates after computing the geometry. Bring the two
-            # robot pad frames up to the same encoder timestamp as the sample.
-            if self._jaw_geoms or self._render_every_step:
+            # mj_step integrates after computing geometry. Synchronize moving
+            # fixtures and the robot pads to the encoder sample time.
+            if self._jaw_geoms or self._render_every_step or self._manipulation_scene:
                 self._mj.mj_kinematics(self._model, self._data)
+                if self._manipulation_scene:
+                    self._mj.mj_comPos(self._model, self._data)
+                    self._mj.mj_comVel(self._model, self._data)
                 if self._render_every_step:
                     self._mj.mj_camlight(self._model, self._data)
             self._step_count += 1
@@ -1923,18 +2207,31 @@ class MuJoCoHAL:
         """
         with self._lock:
             self._check_open()
+            mj, m, d = self._mj, self._model, self._data
             objects: dict[str, dict[str, list[float]]] = {}
             for bname, bid in self._tracked_object_body_ids.items():
-                pos = self._data.xpos[bid].astype(np.float64).tolist()
-                quat = self._data.xquat[bid].astype(np.float64).tolist()
-                cvel = self._data.cvel[bid].astype(np.float64)
+                cvel = d.cvel[bid].copy()
+                if bname.startswith("handle_"):
+                    # A hinged bar moves at a different speed from its assembly's COM.
+                    mj.mj_objectVelocity(m, d, mj.mjtObj.mjOBJ_XBODY, bid, cvel, 0)
                 objects[bname] = {
-                    "pos": pos,
-                    "quat": quat,
+                    "pos": d.xpos[bid].tolist(),
+                    "quat": d.xquat[bid].tolist(),
                     "angvel": cvel[:3].tolist(),
                     "linvel": cvel[3:].tolist(),
                 }
-            return {
+
+            articulations = {}
+            for jid, name in self._articulation_joint_ids.items():
+                articulations[name] = {
+                    "qpos": float(d.qpos[m.jnt_qposadr[jid]]),
+                    "qvel": float(d.qvel[m.jnt_dofadr[jid]]),
+                    "range": m.jnt_range[jid].tolist(),
+                    "type": "slide" if int(m.jnt_type[jid]) == mj.mjtJoint.mjJNT_SLIDE else "hinge",
+                    "axis_world": d.xaxis[jid].tolist(),
+                    "anchor_world": d.xanchor[jid].tolist(),
+                }
+            audit: dict[str, Any] = {
                 "step_count": int(self._step_count),
                 "sim_time_s": float(self._data.time),
                 "contact_count": int(self._data.ncon),
@@ -1943,8 +2240,32 @@ class MuJoCoHAL:
                 "episode_max_contact_force_n": float(self._episode_max_contact_force_n),
                 "episode_max_penetration_m": float(self._episode_max_penetration_m),
                 "objects": objects,
+                "articulations": articulations,
                 "disturbances": [dict(entry) for entry in self._disturbance_log],
             }
+            block = mj.mj_name2id(m, mj.mjtObj.mjOBJ_BODY, "socket_block")
+            if block >= 0:
+                # Report the centre of the opening and the as-built inner wall.
+                wall = m.geom("socket_x_1")
+                x, y, z = d.xpos[block]
+                top = float(z + wall.pos[2] + wall.size[2])
+                audit["socket"] = {
+                    "center": [float(x), float(y), top],
+                    "top_z_m": top,
+                    "bottom_z_m": float(z + wall.pos[2] - wall.size[2]),
+                    "insert_axis": [0, 0, -1],
+                    "clearance_m": float(wall.pos[0] - wall.size[0] - _PEG_HALF_WIDTH),
+                }
+            for name in ("rua_target_zone", "rua_divider_target"):
+                gid = mj.mj_name2id(m, mj.mjtObj.mjOBJ_GEOM, name)
+                if gid >= 0:
+                    rot = d.geom_xmat[gid].reshape(3, 3)
+                    audit["target_zone"] = {
+                        "xy": d.geom_xpos[gid, :2].tolist(),
+                        "yaw": math.atan2(rot[1, 0], rot[0, 0]),
+                    }
+                    break
+            return audit
 
     def close(self) -> None:
         with self._lock:

@@ -1,8 +1,8 @@
-# RUA v0.2.1 · Benchmark protocol and results
+# RUA v0.3.0 · Benchmark protocol and results
 
-[Overview](../README.md) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
+[Overview](../README.md) · [G1](#g1-cross-embodiment) · [G2](#g2-clutter-and-native-tasks) · [G3](#g3-live-recovery) · [G4](#g4-live-agent) · [G5](#g5-articulated-manipulation) · [G6](#g6-tight-clearance-mating) · [G7](#g7-non-prehensile-manipulation) · [G8](#g8-chained-4-stage-workshop-agent) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
 
-These eight sealed runs measure four different outcomes in simulation. G1 measures how much online calibration restores placement success. G2 compares grasp and planning pipelines. G3 tests recovery after a known disturbance. G4 measures the time from an agent request to a changed robot command, alongside the physical result.
+These sealed holdout runs measure eight manipulation gauntlets in live simulation: G1–G4 validate zero-calibration grasp/place, 3D ESDF clutter planning, live 500 Hz recovery, and compiler self-healing agents; G5–G8 (`v0.3.0`) extend zero-privilege validation to unknown 1-DoF articulated mechanisms, tight-clearance compliant mating, non-prehensile pushing/uprighting/tool use, and 4-stage cross-mode LLM agent composition.
 
 ## Scoring
 
@@ -766,6 +766,94 @@ To test provider generality beyond a single reasoning CLI, we benchmarked five a
 2. **Single-transaction 1-shot compiler repair (`rua/client.py`, `rua/pipeline.py`)**: On DashScope `amend 100`, `amend 102`, and `amend 104`, attempt 1 emitted only `def on_event(...)` with zero top-level skills. `validate_source()` returned `program emitted 0 skill steps; call at least one declared skill at top level` inside the same off-HAL worker while 500 Hz standby kept running; **3/3 (100%)** repaired on attempt 2 and passed full physical placement.
 3. **Remaining 2 non-compile failures (disclosed honestly)**: DashScope `amend 101` intercepted the live amendment inside its own local `on_event` handler with a logic bug that placed the box back in `left` (`xy_error=0.228 m`); DSH `escalate 101` hit the 120 s `TimeoutError` on request 0 (14/14 passed on all other DSH episodes).
 
+## G5 Articulated manipulation
+
+[Runner](../benchmarks/gauntlet5_articulated.py) · 500 Hz MuJoCo · RealSense D435 depth noise · 350 control ticks + 20 settle ticks · paired `rua_screw_id` (online 1-DoF screw-axis identification + compliant manifold tracking) vs `blind_pull` (open-loop straight-line pull along handle normal) on identical seeded resets (`seeds 100–104`).
+
+Physical pass criteria after settling: drawer slide `|qpos| >= 0.14 m`, hinged door `|qpos| >= 0.70 rad`, rotary valve `|qpos| >= 0.70 rad`. Zero execution errors across all 72 episodes.
+
+### Panda & XArm7 (60 paired episodes, seeds 100–104)
+
+| Robot | Mechanism | `rua_screw_id` | `blind_pull` | Joint-type ID | Mean axis err (°) | Mean peak force ON / OFF (N) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Panda | `articulated_drawer` | **5/5 (100%)** | 5/5 (100%) | 5/5 | 0.923 | **14.0** / 15.9 |
+| Panda | `articulated_door` (L/R hinge) | **3/5 (60%)** | 0/5 (0%) | 5/5 | **0.060** | 62.8 / 41.2 |
+| Panda | `articulated_valve` | **5/5 (100%)** | 3/5 (60%) | 5/5 | **0.065** | 47.4 / 41.8 |
+| XArm7 | `articulated_drawer` | **5/5 (100%)** | 5/5 (100%) | 5/5 | **0.052** | **182.3** / 185.3 |
+| XArm7 | `articulated_door` (L/R hinge) | **5/5 (100%)** | 1/5 (20%) | 5/5 | **0.030** | **207.2** / 340.7 |
+| XArm7 | `articulated_valve` | **5/5 (100%)** | 5/5 (100%) | 5/5 | **0.023** | 356.6 / 356.6 |
+| **Combined** | **All mechanisms** | **28/30 (93.3%)** | **19/30 (63.3%)** | **30/30 (100%)** | — | Hinged doors: **8/10 (80%)** vs **1/10 (10%)** (+70.0 pp) |
+
+### Zero-shot 6-DoF `i2rt_yam` (12 paired episodes, seeds 100–102)
+
+| Robot | Mechanism | `rua_screw_id` | `blind_pull` | Axis err (°) | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| `i2rt_yam` | `articulated_drawer` | **2/3 (67%)** | 2/3 (67%) | — | Seed 102 `approach_blocked` on tight 6-DoF reach |
+| `i2rt_yam` | `articulated_door` | **1/3 (33%)** | 0/3 (0%) | **0.009** | Seeds 100–101 `unreachable_pose` on 6-DoF wrist arc |
+
+## G6 Tight-clearance mating
+
+[Runner](../benchmarks/gauntlet6_mating.py) · RealSense D435 depth noise · paired `rua_compliant_spiral` (guarded touchdown + Archimedean spiral search + compliant relaxation + 3 mm wedge backoff) vs `open_loop_direct` on identical seeded resets (`seeds 100–104`).
+
+### MuJoCo 1.5 mm clearance (20 paired episodes, 500 Hz + 2 s settle)
+
+Physical pass criteria after release and 40 settling ticks: radial error `<= 10 mm`, insertion depth `>= 20 mm`, tilt `<= 15°`, speed `< 0.025 m/s`.
+
+| Robot | `rua_compliant_spiral` | `open_loop_direct` | Mean depth ON / OFF | Mean radial err ON / OFF | Mean tilt ON / OFF |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Panda | **2/5 (40%)** | 1/5 (20%) | **27.2** / 9.8 mm | 38.7 / 3.9 mm | 25.2° / 3.9° |
+| XArm7 | **5/5 (100%)** | 0/5 (0%) | **45.0** / 0.6 mm | **0.8** / 5.0 mm | **0.0°** / 3.6° |
+| **Combined** | **7/10 (70.0%)** | **1/10 (10.0%)** | **+60.0 pp** | — | Panda seeds 100–101 failed via `jaw_spread` |
+
+### ManiSkill 3.0 GPU (`PegInsertionSide-v1` & `PlugCharger-v1`, 20 paired episodes)
+
+| Task | Horizon | `rua_compliant_spiral` | `open_loop_direct` | Mean spiral points ON / OFF | Dominant stop |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `PegInsertionSide-v1` | 100 ticks | 0/5 (0%) | 0/5 (0%) | 17.0 / 0.0 | `native time limit` vs `blocked_at_entry` |
+| `PlugCharger-v1` | 200 ticks | 0/5 (0%) | 0/5 (0%) | 74.8 / 0.0 | `native time limit` vs `blocked_at_entry` |
+
+Both tasks expose an honest horizon gap: noisy side-view localization offsets exceed the sub-millimetre chamfer, and while spiral search actively explores 17–75 points (vs immediate `blocked_at_entry` open-loop), the 100/200-tick native horizon expires before seating completes.
+
+## G7 Non-prehensile manipulation
+
+[Runner](../benchmarks/gauntlet7_nonprehensile.py) · RealSense D435 depth noise · `seeds 100–104` (50 episodes total, zero execution errors).
+
+### MuJoCo 500 Hz (20 episodes)
+
+| Scene | Method | Success | Notes |
+| --- | --- | ---: | --- |
+| `nonprehensile_push` (15 cm ungraspable slab) | `rua_closed_loop` | **5/5 (100%)** | Mean peak contact force `21.2 N` |
+| `nonprehensile_push` (15 cm ungraspable slab) | `open_loop` | 0/5 (0%) | **+100.0 pp** gain from closed-loop re-sensing |
+| `nonprehensile_upright` (fallen peg) | `rua_upright` | **4/5 (80%)** | All 4 passing seeds stood at `0.00°` tilt; seed 100 fell |
+| `nonprehensile_tool` (yellow L-hook pull) | `rua_tool_pull` | 0/5 (0%) | `step_budget` (3) / `shaft_path_obstructed` (2) |
+
+### ManiSkill 3.0 GPU (30 episodes)
+
+| Task | Method | Horizon | Native success | Dominant failure on missed seeds |
+| --- | --- | ---: | ---: | --- |
+| `PullCube-v1` | `rua_pull` | 50 ticks | **4/5 (80%)** | `object_not_found` (1) |
+| `PushCube-v1` | `rua_push` | 50 ticks | **3/5 (60%)** | `object_not_found` (2) |
+| `PokeCube-v1` (virtual tool-tip frame) | `rua_tool_poke` | 50 ticks | **2/5 (40%)** | `grasp_stalled` / `time limit` / `shaft_path_obstructed` |
+| `PullCubeTool-v1` | `rua_tool_pull` | 100 ticks | 0/5 (0%) | `hook_too_shallow` (3) / `shaft_path_obstructed` (2) |
+| `LiftPegUpright-v1` | `rua_upright` | 50 ticks | 0/5 (0%) | `upright_unconfirmed` (small residual tilt vs strict native threshold) |
+| `PushT-v1` | `rua_stick_push` | 100 ticks | 0/5 (0%) | `step_budget` (4) / `native time limit` (1) |
+
+## G8 Chained 4-stage workshop agent
+
+[Runner](../benchmarks/gauntlet8_workshop_agent.py) · 500 Hz MuJoCo `workshop` · Panda · RealSense D435 depth noise · `compile_retries=1` · `seeds 100–104` (15 episodes across 3 providers, zero execution errors).
+
+Every episode must chain four physical stages in one bounded DSL program: **(S1)** pull drawer open `>= 140 mm`, **(S2)** sense & extract the exposed red peg `>= 45 mm` above the tray, **(S3)** spiral-mate the peg into the 1.5 mm dark socket (`>= 20 mm` depth, `<= 10 mm` radial error, `<= 15°` tilt), and **(S4)** close the drawer back to `<= 50 mm` and hold stable for 2.0 s.
+
+| Provider & Model | Semantic Comp. | S1 Open | S2 Extract | S3 Mate | S4 Close | Full 4/4 Physical | Repairs / Errors | Mean Ready |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Oracle Mock** (6-call reference) | 5/5 (100%) | **5/5 (100%)** | **5/5 (100%)** | **5/5 (100%)** | 2/5 (40%) | **2/5 (40%)** | 0 / 0 | 0.00 s |
+| **Codex CLI `gpt-6.2-sol` (low)** | **5/5 (100%)** | **5/5 (100%)** | **4/5 (80%)** | **3/5 (60%)** | 2/5 (40%) | **2/5 (40%)** | **0 / 0** | **13.09 s** |
+| **DSH `deepseek-flash`** | 1/5 (20%) | **5/5 (100%)** | **4/5 (80%)** | 1/5 (20%) | 2/5 (40%) | **1/5 (20%)** | **0 / 0** | 23.97 s |
+
+- On the Oracle Mock reference, **5/5 (100%)** episodes opened the drawer, extracted the peg, and seated it into the 1.5 mm socket to **44.0 mm** full depth with **`0.2–1.1 mm`** radial error and **`0.0°`** tilt; the 3 non-full episodes (`100, 103, 104`) all stopped solely at Stage 4 inward drawer closing (`unreachable_pose`).
+- Live **Codex CLI `gpt-6.2-sol`** generated the exact 6-call cross-mode program on **5/5 (100%)** seeds with zero compile repairs and matched the oracle's **2/5 (40%)** end-to-end physical pass rate (`seeds 101 & 102`: `44.0 mm` depth, `1.0–1.2 mm` radial error, `0 mm` closed drawer).
+- Live **DSH `deepseek-flash`** achieved **0 `ProgramError`** and **1/5 (20%)** full 4-stage physical completion (`seed 102`: `44.0 mm` depth, `1.4 mm` radial error, `1 mm` closed drawer); on 4 seeds it inserted an extra `sense()` call (`7–8` steps instead of `6`), which fails the strict 6-step composition check while remaining physically executable.
+
 ## Limitations and failure analysis
 
 **Upstream MJCF assets and integration.** Five of the ten G1 models had zero successes in every condition. The nominal traces below identify the failure stage. They leave the respective contributions of upstream assets, gripper integration, workspace selection and controller behaviour unresolved. Model-specific tuning would need a new split.
@@ -862,6 +950,35 @@ python -m benchmarks.gauntlet4_agent_dx --provider codex --effort high \
   --output "$out/g4_codex_high_holdout.json"
 ```
 
+### Run the v0.3.0 universal manipulation schedules (G5–G8)
+
+```sh
+python -m benchmarks.gauntlet5_articulated \
+  --robots Panda,XArm7 --seeds "$s5" --output "$out/g5_holdout.json"
+
+python -m benchmarks.gauntlet5_articulated \
+  --robots i2rt_yam --scenes articulated_drawer,articulated_door \
+  --seeds 100,101,102 --output "$out/g5_yam_zeroshot.json"
+
+python -m benchmarks.gauntlet6_mating --suite mujoco \
+  --robots Panda,XArm7 --seeds "$s5" --output "$out/g6_mj_holdout.json"
+
+python -m benchmarks.gauntlet6_mating --suite maniskill \
+  --seeds "$s5" --output "$out/g6_ms_holdout.json"
+
+python -m benchmarks.gauntlet7_nonprehensile --suite mujoco \
+  --seeds "$s5" --output "$out/g7_mj_holdout.json"
+
+python -m benchmarks.gauntlet7_nonprehensile --suite maniskill \
+  --seeds "$s5" --output "$out/g7_ms_holdout.json"
+
+python -m benchmarks.gauntlet8_workshop_agent --provider mock \
+  --seeds "$s5" --mjcf-path "$RUA_MJCF_DIR" --output "$out/g8_mock_holdout.json"
+
+python -m benchmarks.render_showcase_v03 --demo all \
+  --mjcf-dir "$RUA_MJCF_DIR" --output-dir "$out/showcase_v03"
+```
+
 ### Render the showcase
 
 [The renderer](../benchmarks/render_showcase.py) exports an MP4 at 20 fps, a PNG contact sheet and a JSON/Markdown receipt pair for each demo. The shelf view uses a dedicated presentation camera. The settling overlay reports retrospective episode peaks. The seed-100 recovery replay is separate from G3's 200–209 evaluation.
@@ -903,3 +1020,12 @@ The ledger identifies the original sealed payloads. Recomputed digests matched a
 | `g4_deepseek_v4_1_flash_5seed` | 15 | `90cbeb8d0bc8557cf340469a6c8b43512f80ecc8da4dbdef7788b9fb61a9b4fb` |
 | `g4_deepseek_v4_1_flash_5seed_repair` | 15 | `fb36a6f04ebcad4569f8ae8244a0eb870241ec4a5d528dcde65c18ca2840a7a1` |
 | `g4_dsh_deepseek_flash_5seed_repair` | 15 | `3cb8737b0d7da93f073acf563ee45c5e0aefc7416480693ba34ef4ad5d1d9ba3` |
+| `g5_holdout` | 60 | `41f2398b7f05e51494ee6084219fc73cdaf0bfc148bc7a671fb9199863ea4db2` |
+| `g5_yam_zeroshot` | 12 | `7698a829e20f863c5120d72fdd341eba6f4d4db96875fdd3a9e4e369a6349d81` |
+| `g6_mj_holdout` | 20 | `4d2bfb7da328fe3c426f06f7859dea1165e6f63dededc672c72755ba45fc2b52` |
+| `g6_ms_holdout` | 20 | `5ddcf6524b84d4d7e9e2ea38b1a0408a57fd0d8c41354f4b29d700488ef55958` |
+| `g7_mj_holdout` | 20 | `f9295f2dc1fbf9328ebec5c18f51a4d164d7b522c8c6158c8e8f3b728a124404` |
+| `g7_ms_holdout` | 30 | `aaa57178c83d37d0335f79b4fb4f8ba66ca0f4be2a08db828812b1aff01c0d2f` |
+| `g8_mock_holdout` | 5 | `689b0a89756a6164e25c0be9fc972b15a0ef6871820421ddbe4ff5353d5f14da` |
+| `g8_codex_62sol_holdout` | 5 | `31db463d0328ba11ba45428647e80027fe9d2c8460b6f67ad07d1e0b445720e0` |
+| `g8_dsh_deepseek_flash_holdout` | 5 | `90c19c2e061b920ec029423cdc4b2e834b1a4b596f43bb7c669bef6ae839fb9b` |

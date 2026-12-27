@@ -380,3 +380,89 @@ class DisturbanceEvent:
     step: int
     timestamp_ns: int
     detail: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ScrewAxisEstimate:
+    """Online sensor-derived estimate of a 1-DoF prismatic or revolute manifold."""
+
+    joint_type: str  # "prismatic" | "revolute"
+    axis: np.ndarray  # (3,) unit pull direction (prismatic) or rotation axis (revolute)
+    pivot: np.ndarray  # (3,) world-frame point on axis (origin for prismatic)
+    radius_m: float  # lever radius from pivot to grasp point (0.0 for prismatic)
+    confidence: float  # [0, 1]
+    residual_m: float  # RMS kinematic fit error in metres
+    samples_used: int
+    probe_direction: np.ndarray  # (3,) unit positive opening tangent at grasp point
+
+    def __post_init__(self) -> None:
+        if self.joint_type not in ("prismatic", "revolute"):
+            raise ValueError(f"Unsupported joint_type {self.joint_type!r}")
+        object.__setattr__(self, "axis", normalize(_vec3(self.axis)))
+        object.__setattr__(self, "pivot", _vec3(self.pivot))
+        object.__setattr__(self, "probe_direction", normalize(_vec3(self.probe_direction)))
+
+
+@dataclass(frozen=True)
+class ArticulationTrace:
+    """Zero-privilege report for 1-DoF articulated mechanism manipulation."""
+
+    success: bool
+    steps: int
+    total_s: float
+    joint_type: str
+    axis_estimate: ScrewAxisEstimate | None
+    displacement_achieved: float  # metres (prismatic) or radians (revolute)
+    target_displacement: float
+    max_residual_norm: float = 0.0
+    regrasps: int = 0
+    reason: str = ""
+    timings_ms: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MatingTrace:
+    """Zero-privilege report for guarded-contact tight-clearance assembly / mating."""
+
+    success: bool
+    steps: int
+    total_s: float
+    touchdown_detected: bool
+    spiral_points_searched: int
+    engagement_offset_m: np.ndarray  # (2,) (du, dv) offset in search plane where hole engaged
+    insertion_depth_m: float
+    max_effort_proxy: float = 0.0
+    wedge_recoveries: int = 0
+    reason: str = ""
+    timings_ms: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolFrameSpec:
+    """Rigid virtual end-effector frame T_tcp_to_tip estimated from RGB-D point cloud."""
+
+    tool_id: str
+    T_tcp_to_tip: Transform
+    tip_radius_m: float
+    shaft_axis_tcp: np.ndarray  # (3,) unit principal shaft axis in TCP frame
+    hook_offset_tcp: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=np.float64))
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shaft_axis_tcp", normalize(_vec3(self.shaft_axis_tcp)))
+        object.__setattr__(self, "hook_offset_tcp", _vec3(self.hook_offset_tcp))
+
+
+@dataclass(frozen=True)
+class PushTrace:
+    """Zero-privilege report for non-prehensile pushing, tool-use, uprighting, or surface tracing."""
+
+    success: bool
+    steps: int
+    total_s: float
+    mode: str  # "push" | "pull" | "poke" | "tool_pull" | "upright" | "trace_surface"
+    initial_error_m: float
+    final_error_m: float
+    final_yaw_error_rad: float = 0.0
+    push_strokes: int = 0
+    reason: str = ""
+    timings_ms: dict[str, float] = field(default_factory=dict)

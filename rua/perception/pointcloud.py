@@ -7,6 +7,7 @@ kinematic link capsules — zero simulator state, masks, or hardcoded palettes.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from colorsys import rgb_to_hsv
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -500,6 +501,13 @@ def color_name_from_rgb(rgb: np.ndarray) -> str:
             return "white"
         return "gray"
 
+    # A shaded red near 0° in HSV can be near 34° in Lab, inside the
+    # red/brown sector. Require red to dominate yellow before using HSV.
+    if L < 42.0 and a > 15.0 and a > 1.25 * max(b, 0.0):
+        rgb_hue = 360.0 * rgb_to_hsv(*(np.asarray(rgb) / 255.0))[0]
+        if rgb_hue < 25.0 or rgb_hue >= 340.0:
+            return "red"
+
     hue = float(np.degrees(np.arctan2(b, a)) % 360.0)
     # Verified D65 CIELAB hue sectors:
     # red ~35 deg, orange/brown ~60 deg, yellow ~97 deg, green ~140 deg,
@@ -555,15 +563,27 @@ def _compute_pca_obb(points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nda
 def _filter_color_edges(
     pairs: np.ndarray, colors: np.ndarray, threshold: float
 ) -> np.ndarray:
-    """Separate distinct hues, including shaded surfaces with muted chroma."""
-    ab = rgb_to_lab(colors)[:, 1:]
-    colored = np.linalg.norm(ab, axis=1) > 14.0
+    """Cut material boundaries while keeping similarly shaded faces connected."""
+    lightness, a, b = rgb_to_lab(colors).T
+    chroma = np.hypot(a, b)
     i, j = pairs.T
-    # In shadow the distance between two colors shrinks, while opposite
-    # chromatic directions remain distinguishable. Leave neutral edges alone.
-    opposite = ab[i, 0] * ab[j, 0] + ab[i, 1] * ab[j, 1] < 0
-    distance = np.hypot(ab[i, 0] - ab[j, 0], ab[i, 1] - ab[j, 1])
-    return pairs[~(colored[i] & colored[j] & (opposite | (distance > threshold)))]
+    low = np.minimum(chroma[i], chroma[j])
+    high = np.maximum(chroma[i], chroma[j])
+    dot = a[i] * a[j] + b[i] * b[j]
+    ab_sq = (a[i] - a[j]) ** 2 + (b[i] - b[j]) ** 2
+    lab_sq = ab_sq + (lightness[i] - lightness[j]) ** 2
+    distinct = (low > 14.0) & ((dot < 0) | (ab_sq > threshold**2))
+
+    # Compare hue directions without wrapping angles at 360°. Ignore hue
+    # noise on gray surfaces and allow two saturated faces to share a hue.
+    hue_jump = dot <= np.cos(np.deg2rad(25.0)) * low * high
+    contrast = (high > 14.0) & hue_jump & (lab_sq >= 36.0**2)
+    # A muted support and a shaded handle can share a warm hue. Lightness
+    # contributes useful contrast here even when the a/b distance is small.
+    chroma_jump = (high >= 26.0) & (high - low >= 16.0) & (
+        ((low <= 20.0) & (lab_sq >= 22.0**2)) | (hue_jump & (ab_sq >= 22.0**2))
+    )
+    return pairs[~(distinct | contrast | chroma_jump)]
 
 
 def _euclidean_clusters(

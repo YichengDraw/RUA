@@ -66,14 +66,15 @@ def _vector(value: Any, size: int) -> np.ndarray:
 
 
 def _delivery_goal(env: Any) -> np.ndarray | None:
-    """Only an explicit task destination can be used as a pick instruction."""
+    """Read only the explicit task destination, including visible push targets."""
     goal = getattr(env, "goal_pos", None)
-    if goal is None:
-        site = getattr(env, "goal_site", None)
-        if site is None:
-            return None
-        goal = site.pose.p
-    return _vector(goal, 3)
+    if goal is not None:
+        return _vector(goal, 3)
+    for name in ("goal_site", "goal_region", "goal_tee"):
+        site = getattr(env, name, None)
+        if site is not None:
+            return _vector(site.pose.p, 3)
+    return None
 
 
 def convert_maniskill_extrinsics(cam_param: Mapping[str, Any]) -> np.ndarray | None:
@@ -315,7 +316,7 @@ class ManiSkillHAL:
                     effort = cand
                     break
 
-        # Compute physical jaw width when two symmetric mimic fingers trail the arm joints.
+        # Only coupled fingers add an encoder. A stick has one encoder per drive.
         gripper_width: np.ndarray | None = None
         if self._action_dim is not None and q.size == self._action_dim + 1 and q.size >= 2:
             width = float(max(0.0, q[-2]) + max(0.0, q[-1]))
@@ -485,7 +486,7 @@ class ManiSkillHAL:
         act_dim = self._action_dim
         if act_dim is None or target.size == act_dim:
             env_action = target
-        elif target.size == act_dim + 1 and act_dim >= 2:
+        elif target.size == q_curr.size == act_dim + 1 and act_dim >= 2:
             # Map the two parallel finger targets to one coupled command.
             arm = target[: act_dim - 1]
             finger_mean = float(0.5 * (target[-2] + target[-1]))
@@ -540,7 +541,7 @@ class ManiSkillHAL:
             return dict(self._eval_status)
 
     def task_goal_xyz(self) -> np.ndarray | None:
-        """Read a pick task's requested destination without consulting any object."""
+        """Read the task destination independently of the manipulated objects."""
         with self._lock:
             self._check_open()
             if self._last_obs is None:
@@ -555,7 +556,8 @@ class ManiSkillHAL:
                 raise RuntimeError("Reset the environment before requesting an audit")
             env = getattr(self._env, "unwrapped", self._env)
             objects = {}
-            for name in ("cube", "cubeA", "cubeB", "obj"):
+            movable = ("cubeA", "cube", "obj", "peg", "charger", "l_shape_tool", "tee")
+            for name in (*movable, "cubeB", "box", "receptacle", "goal_tee", "goal_region"):
                 actor = getattr(env, name, None)
                 if actor is None:
                     continue
@@ -566,7 +568,7 @@ class ManiSkillHAL:
                     if velocity is not None:
                         state[key] = _vector(velocity, 3)
                 objects[name] = state
-            picked = next((k for k in ("cubeA", "cube", "obj") if k in objects), None)
+            picked = next((k for k in movable if k in objects), None)
             goal = _delivery_goal(env)
             if picked == "cubeA" and "cubeB" in objects:
                 # The green support is visible to the policy only through RGB-D.

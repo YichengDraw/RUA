@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rua-pick-place"
-version = "0.2.1"
-description = "Drop-in universal grasp and place engine: zero-calibration morphology, real-noise 6-DoF grasp/place, 3D ESDF planning, live 500 Hz recovery, and compiler-guided self-healing LLM agents"
+version = "0.3.0"
+description = "Drop-in universal single-arm manipulation engine: zero-calibration grasp/place, online screw-axis articulation, compliant tight-clearance mating, non-prehensile pushing/uprighting/tool use, 500 Hz recovery, and self-healing LLM agents"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"

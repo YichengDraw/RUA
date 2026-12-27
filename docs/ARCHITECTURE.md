@@ -6,16 +6,17 @@ A shelf transfer illustrates the two entry points. Give [`UniversalGraspPlaceEng
 
 ## Module map and two-zone firewall
 
-The v0.2.1 package contains **58 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
+The v0.3.0 package contains **68 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
 
 | Zone | Files | Responsibility |
 | --- | ---: | --- |
-| 1 · [Package root](../rua/__init__.py) | 18 | Public API, shared types, engine entry point, session, program, pipeline, events, registry, CLI and receipts |
+| 1 · [Package root](../rua/__init__.py) | 18 | Public API, shared types, `UniversalManipulationEngine` entry point, session, program, pipeline, events, registry, CLI and receipts |
 | 1 · [hal](../rua/hal/__init__.py), [providers](../rua/providers/__init__.py) | 3 + 5 | Sensor contract, offline device, planner protocol, mock, HTTP and CLI transports |
 | 1 · [primitives](../rua/primitives/__init__.py) except `manipulation.py` | 3 | Policy contracts, registry and basic joint, hold and jaw actions |
 | 2 · [morphology](../rua/morphology/__init__.py), [calibration](../rua/calibration/__init__.py) | 4 + 3 | Robot topology, kinematics, actuator identification and camera fitting |
 | 2 · [perception](../rua/perception/__init__.py), [grasp](../rua/grasp/__init__.py) | 4 + 3 | Scene reconstruction, object queries, grasp and placement candidates |
-| 2 · [planning](../rua/planning/__init__.py), [recovery](../rua/recovery/__init__.py), [manipulation](../rua/primitives/manipulation.py) | 3 + 3 + 1 | Paths, event detection, retries and shared action state |
+| 2 · [planning](../rua/planning/__init__.py), [recovery](../rua/recovery/__init__.py), [manipulation](../rua/primitives/manipulation.py) | 3 + 3 + 1 | 3D ESDF paths, event detection, retries and 11-primitive shared action runtime |
+| 2 · [articulation](../rua/articulation/__init__.py), [mating](../rua/mating/__init__.py), [nonprehensile](../rua/nonprehensile/__init__.py) | 3 + 3 + 4 | Online 1-DoF screw-axis ID & manifold tracking (M2), compliant spiral mating (M3), planar pushing, uprighting, surface tracing & virtual tool-tip frames (M4) |
 | 2 · [sim](../rua/sim/__init__.py), [hardware](../rua/hardware/__init__.py) | 4 + 4 | MuJoCo, ManiSkill, sensor noise, device bridges and safety limits |
 
 **Zone 1** directly imports only standard-library modules, NumPy and RUA modules. [Package exports](../rua/__init__.py) resolve lazily. Importing `rua` or using the offline session requires only NumPy. Selecting the full engine pulls in Zone 2 geometry modules, some of which import SciPy at module load.
@@ -82,18 +83,30 @@ The planner first tests a direct joint path. When blocked, RRT-Connect grows two
 
 The G3 runner fixes the pinch and wrist orientation, adds a sensor-based target reacquisition step after a knock and controls the single retry. Those results apply to that configuration.
 
+## Universal manipulation modes (`v0.3.0`)
+
+`UniversalManipulationEngine` (backwards-compatible alias `UniversalGraspPlaceEngine`) unifies four zero-privilege manipulation modes over the same `RobotHAL`, morphology, ESDF planner, and bounded DSL runtime:
+
+1. **M1 · Prehensile Grasp & Place (`pick_and_place`)** — 6-DoF grasp synthesis, coupled placement feasibility, 3D ESDF RRT-Connect + CHOMP-lite transit, and 500 Hz disturbance recovery.
+2. **M2 · Articulated Manipulation (`articulate` · [`rua/articulation/`](../rua/articulation/__init__.py))** — Localizes handles from RGB-D geometry/colour without URDF joint metadata, probes to collect initial displacement samples, fits a 1-DoF prismatic or revolute screw axis online via [`ScrewAxisIdentifier`](../rua/articulation/screw_id.py), and tracks the tangent manifold compliantly while damping transverse residual load and caching the discovered axis for signed closing strokes.
+3. **M3 · Tight-Clearance Compliant Mating (`mate` · [`rua/mating/`](../rua/mating/__init__.py))** — Fits the socket rim plane and opening from noisy RGB-D (`estimate_socket_entry_from_cloud`), performs guarded axial touchdown to measure the physical contact plane, searches via an Archimedean spiral ([`SpiralSearchPolicy`](../rua/mating/spiral_search.py)) with gentle inter-point lift and progressive preload, and seats compliantly with lateral residual relaxation and 3 mm wedge backoff recovery.
+4. **M4 · Non-Prehensile Manipulation & Tool Composition (`push_object`, `upright_object`, `use_tool`, `trace_surface` · [`rua/nonprehensile/`](../rua/nonprehensile/__init__.py))** — Closed-loop visual-servoing planar pushing and pulling for ungraspable/large objects, extrinsic uprighting of fallen bars (`upright.py`), compliant surface tracing, and SE(3) virtual tool-tip frame composition ([`ToolFrameAdapter`](../rua/nonprehensile/tool_frame.py)) so held tools share the same kinematic/pushing abstractions.
+
 ## Bounded programs and live amendments
 
 A `PlannerProvider` returns program text. [`program.py`](../rua/program.py) interprets an allowlisted Python syntax subset as a domain-specific language (DSL). The source limit is 16 KiB, the tree limit is 4,096 nodes, the interpreter budget is 8,192 operations and a plan has 1–256 commands. Registered Python policies and drivers are trusted application code.
 
 [`Pipeline`](../rua/pipeline.py) checks symbolic arguments, numeric bounds, integer fields and required capabilities before swapping the queue. Its HAL-free helper `validate_source()` runs inside the off-HAL planning worker (`Session(..., compile_retries=1)`), feeding line-numbered compiler diagnostics back to the provider within the same request deadline while the robot holds live standby. [`EventPolicy`](../rua/events.py) invokes `on_event(event, state, params)` with the current observation-derived state and resolved settings. A valid local replacement takes effect as a unit. If the hook returns no commands, the session can request a new plan. The provider worker handles generation and the run thread owns device commands.
 
-The default registry exposes `hold`, `move_joint` and `grip`. `engine.registry()` also exposes `sense`, `calibrate`, `move_pose`, `grasp`, `place` and `recover` through [`ManipulationRuntime`](../rua/primitives/manipulation.py). For example, the [G4 application](../benchmarks/gauntlet4_agent_dx.py) binds the red object and left zone before executing a program like this one.
+The default registry exposes `hold`, `move_joint` and `grip`. `engine.registry()` exposes **11 manipulation primitives** — `sense`, `calibrate`, `move_pose`, `grasp`, `place`, `recover`, `articulate`, `mate`, `push`, `upright`, and `trace_surface` — through [`ManipulationRuntime`](../rua/primitives/manipulation.py). For example, the [G8 workshop benchmark](../benchmarks/gauntlet8_workshop_agent.py) chains four stages across M1–M3 in a single bounded program:
 
 ```python
 sense()
+articulate("handle", target_mm=180)
+sense()
 grasp("red", squeeze_mm=3)
-place("left", clearance_mm=18)
+mate("socket", search_radius_mm=15, depth_mm=32)
+articulate("handle", target_mm=-180)
 ```
 
 To add an action, register a class with a [`PrimitiveSpec`](../rua/primitives/base.py), configure each invocation in `bind(hal, params)` and return one `ControlOutput` from `step(obs, context)`. The host sends the final command even when its `done` flag is true. Inspect `registry.describe()` to see what an agent can tune.

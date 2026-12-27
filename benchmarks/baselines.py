@@ -7,11 +7,12 @@ policies can only observe, reset and step a RobotHAL-shaped sensor port.
 from __future__ import annotations
 
 import argparse
+import itertools
+import os
 from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
-import os
 from pathlib import Path
 from time import perf_counter
 
@@ -21,11 +22,12 @@ import numpy as np
 
 from rua.engine import UniversalGraspPlaceEngine
 from rua.morphology import MorphologyAnalyzer
-from rua.planning import MPLibPlanner, MotionPlanner
+from rua.planning import MotionPlanner, MPLibPlanner
 from rua.recovery import MonitorConfig
 from rua.sim import MuJoCoHAL, RealisticDepthNoise
 from rua.types import GraspCandidate, PlannedTrajectory, Transform
-from .auditor import PhysicalAuditor, STAGES
+
+from .auditor import STAGES, PhysicalAuditor
 
 ROBOTS = ("Panda", "UR5e", "IIWA", "Kinova3", "XArm7", "Sawyer", "Jaco",
           "agilex_piper", "i2rt_yam", "unitree_z1")
@@ -52,13 +54,20 @@ def seeds(spec):
 
 def resolve_mjcf(robot, mjcf_dir=None, menagerie_dir=None):
     root = Path(mjcf_dir or os.environ.get("RUA_MJCF_DIR", "assets/mjcf")).expanduser()
-    aliases = {"Panda": "franka_emika_panda/panda", "UR5e": "universal_robots_ur5e/ur5e",
-               "IIWA": "kuka_iiwa_14/iiwa14", "Kinova3": "kinova_gen3/gen3",
-               "XArm7": "ufactory_xarm7/xarm7", "agilex_piper": "agilex_piper/piper",
-               "i2rt_yam": "i2rt_yam/yam", "unitree_z1": "unitree_z1/z1"}
+    aliases = {
+        "Panda": ("franka_emika_panda/panda",),
+        "UR5e": ("universal_robots_ur5e/ur5e",),
+        "IIWA": ("kuka_iiwa_14/iiwa14",),
+        "Kinova3": ("kinova_gen3/gen3",),
+        "XArm7": ("ufactory_xarm7/xarm7",),
+        "Sawyer": ("rethink_sawyer/sawyer", "rethink_robotics_sawyer/sawyer"),
+        "agilex_piper": ("agilex_piper/piper",),
+        "i2rt_yam": ("i2rt_yam/yam",),
+        "unitree_z1": ("unitree_z1/z1",),
+    }
     for base in (root, Path(menagerie_dir or root / "mujoco_menagerie").expanduser()):
         for stem in (robot, robot.lower(), f"{robot}/z1_gripper" if robot == "unitree_z1"
-                     else f"{robot}/{robot}", aliases.get(robot, robot)):
+                     else f"{robot}/{robot}", *aliases.get(robot, ())):
             path = base / (stem + ".xml")
             if path.is_file():
                 return path
@@ -211,8 +220,8 @@ def _workspace(morph):
     # Scene props have fixed metric offsets from the table centre. Preserve
     # lateral separation at the scaled goal and the same usable edge margin.
     shift = SCENES["tabletop"][2][1] * (1. - scale)
-    return dict(table_center_xy=(tx, -shift), table_top_z=base_z,
-                table_size_xy=(0.55 * scale, 0.70 * scale + 2 * shift))
+    return {"table_center_xy": (tx, -shift), "table_top_z": base_z,
+            "table_size_xy": (0.55 * scale, 0.70 * scale + 2 * shift)}
 
 
 def _fixed_housings(morph):
@@ -741,7 +750,7 @@ class _ClearanceMPLib(MPLibPlanner):
     @staticmethod
     def _interpolate(path):
         points = [path[0]]
-        for a, b in zip(path, path[1:]):
+        for a, b in itertools.pairwise(path):
             n = max(1, int(np.ceil(np.max(np.abs(b - a)) / 0.03 - 1e-9)))
             points.extend(np.linspace(a, b, n + 1)[1:])
         return np.asarray(points)
@@ -815,8 +824,8 @@ class _ClearanceMPLib(MPLibPlanner):
         self.last_error = None
         points = np.empty((0, len(q_start)))
         minimum = -np.inf
-        stats = dict(budget_s=max_iters / 60., attempts=0, projections=0,
-                     approach_points=sum(map(len, clouds)))
+        stats = {"budget_s": max_iters / 60., "attempts": 0, "projections": 0,
+                 "approach_points": sum(map(len, clouds))}
         self.model_info["plans"].append(stats)
         deadline = start + stats["budget_s"]
         # When the straight segment is clear, allow MPLib's native simplifier
@@ -828,9 +837,10 @@ class _ClearanceMPLib(MPLibPlanner):
                 break
             stats["attempts"] += 1
             self._mplib.planning_world.set_use_point_cloud(bool(clouds))
-            constraints = {} if direct and not attempt else dict(
-                no_simplification=True, constraint_function=constraint, constraint_jacobian=jacobian,
-                constraint_tolerance=5e-5)
+            constraints = {} if direct and not attempt else {
+                "no_simplification": True, "constraint_function": constraint,
+                "constraint_jacobian": jacobian, "constraint_tolerance": 5e-5,
+            }
             status, path = self._mplib.planner.plan(
                 q_start, [q_goal], planner_name="RRTConnect", time=remaining, range=step_rad, **constraints)
             if status != "Exact solution" or not len(path):
@@ -858,11 +868,13 @@ class MPLibSixDoFBaseline(RUAFull):
         if planner._mplib is not None:
             import mplib
 
-            planner.model_info = dict(version=mplib.__version__, move_group=planner._mplib.move_group,
-                                      urdf=Path(urdf).name if urdf else "generated",
-                                      srdf=Path(srdf).name if srdf else None,
-                                      planner="RRTConnect", refinement="local ESDF projection",
-                                      ompl_seed_control=False, plans=[])
+            planner.model_info = {
+                "version": mplib.__version__, "move_group": planner._mplib.move_group,
+                "urdf": Path(urdf).name if urdf else "generated",
+                "srdf": Path(srdf).name if srdf else None,
+                "planner": "RRTConnect", "refinement": "local ESDF projection",
+                "ompl_seed_control": False, "plans": [],
+            }
         self.engine.planner = PlannerLog(planner)
 
 
@@ -982,7 +994,7 @@ def run_mujoco(path, scene, seed, policy=RUAFull, *, noise="realsense_d435",
                 result = method.run(query, target, max_steps - sensor.ticks)
         except BudgetExceeded as exc:
             row["reason"] = str(exc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - Audit every controller failure.
             row.update(error_row(exc))
         if result is not None:
             row.update(controller_completed=bool(result.success), reason=result.reason,
@@ -1013,7 +1025,7 @@ def run_mujoco(path, scene, seed, policy=RUAFull, *, noise="realsense_d435",
             driver.score(row)
         if hasattr(setup, "score"):
             setup.score(hal, e, row)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Keep failed trials in the denominator.
         row.update(error_row(exc))
     finally:
         if hal is not None:

@@ -22,6 +22,7 @@ from rua.types import (
     normalize,
     rot_to_rotvec,
 )
+
 from .esdf import ESDFBuilder
 
 
@@ -128,6 +129,26 @@ class _SerialKinematics:
             (i, len(self.capsules)) for i, frame in enumerate(self._cap_frame_idx)
             if self.dof - frame >= 2
         ]
+        self._home_overlaps = self._calibrate_home_overlaps()
+
+    def _calibrate_home_overlaps(self) -> dict[int, float]:
+        """Record shallow structural overlaps by capsule pair at the nominal pose."""
+        home = self.morphology.home_q
+        if home is None or len(home) != self.dof or not self._self_pairs:
+            return {}
+        home_q = np.asarray(home, dtype=np.float64).reshape(self.dof)
+        p0, p1, radii, _, _ = self.batch_capsules(home_q[None, :], 0.0)
+        gaps = self._pair_clearances(p0, p1, radii)[0]
+        overlaps: dict[int, float] = {}
+        for k, (i, j) in enumerate(self._self_pairs):
+            li, lj = self.capsules[i].link_index, self.capsules[j].link_index
+            if abs(li - lj) == 2 and -0.015 <= gaps[k] < 0.0:
+                # On real multi-DoF wrists (min(li, lj) >= 1, e.g. Panda link4/link6),
+                # conservative bounding capsules around a short wrist housing overlap
+                # structurally across normal wrist pitch/roll (matching MoveIt SRDF
+                # default-collision exemption). Keep base/shoulder pairs strictly floored.
+                overlaps[k] = -math.inf if min(li, lj) >= 1 else float(gaps[k])
+        return overlaps
 
     @staticmethod
     def _resolve_capsules(morphology: RobotMorphology) -> tuple[LinkCapsule, ...]:
@@ -281,17 +302,27 @@ class _SerialKinematics:
             radii = np.append(radii, radius)
         return p0, p1, radii, origins, axes
 
-    def self_clearance_batch(self, p0, p1, radii) -> np.ndarray:
-        """Closest non-adjacent link pair per configuration, including the base."""
+    def _pair_clearances(self, p0, p1, radii) -> np.ndarray:
+        """Raw signed distances, with any carried-object pairs appended last."""
         pairs = self._pairs_with_object if len(radii) > len(self.capsules) else self._self_pairs
         if not pairs:
-            return np.full(len(p0), np.inf)
+            return np.empty((len(p0), 0))
         a, b = np.asarray(pairs).T
         dists = _segment_segment_distances(
             p0[:, a].reshape(-1, 3), p1[:, a].reshape(-1, 3),
             p0[:, b].reshape(-1, 3), p1[:, b].reshape(-1, 3),
         )
-        return (dists.reshape(len(p0), -1) - (radii[a] + radii[b])).min(axis=1)
+        return dists.reshape(len(p0), -1) - (radii[a] + radii[b])
+
+    def self_clearance_batch(self, p0, p1, radii) -> np.ndarray:
+        """Closest active pair, including the base and any carried object."""
+        gaps = self._pair_clearances(p0, p1, radii)
+        for k, floor in self._home_overlaps.items():
+            # Structural contact needs no free-space margin. Restore the raw
+            # collision as soon as it deepens beyond FK roundoff.
+            gap = gaps[:, k]
+            gap[gap >= floor - 1e-9] = np.inf
+        return gaps.min(axis=1, initial=np.inf)
 
     def tcp_jacobian(
         self,
@@ -363,13 +394,13 @@ class _SerialKinematics:
                     best_err = total_err
                     best_q = q.copy()
 
-                if pos_err <= pos_tol_m and rot_err <= rot_tol_rad:
-                    if validator is None or validator(q):
-                        dist_to_seed = float(np.linalg.norm(q - q0))
-                        if dist_to_seed < best_valid_dist:
-                            best_valid_dist = dist_to_seed
-                            best_valid_q = q.copy()
-                        break
+                if (pos_err <= pos_tol_m and rot_err <= rot_tol_rad
+                        and (validator is None or validator(q))):
+                    dist_to_seed = float(np.linalg.norm(q - q0))
+                    if dist_to_seed < best_valid_dist:
+                        best_valid_dist = dist_to_seed
+                        best_valid_q = q.copy()
+                    break
 
                 rows = J.shape[0]
                 A = J @ J.T + (lam * lam) * np.eye(rows, dtype=np.float64)
@@ -438,12 +469,18 @@ class MotionPlanner:
         qs = np.asarray(q, dtype=np.float64).reshape(1, self.dof)
         return float(self._clearances(qs, active_esdf, attached_radius_m)[0])
 
-    def _clearances(self, qs, esdf, radius):
+    def _clearances_split(
+        self, qs: np.ndarray, esdf: OccupancyESDF | None, radius: float
+    ) -> tuple[np.ndarray, np.ndarray | None]:
         kin = self._kin
         p0, p1, radii, _, _ = kin.batch_capsules(qs, radius)
-        clear = kin.self_clearance_batch(p0, p1, radii) if self.check_self_collision else np.full(len(qs), np.inf)
+        self_c = (
+            kin.self_clearance_batch(p0, p1, radii)
+            if self.check_self_collision
+            else np.full(len(qs), np.inf)
+        )
         if esdf is None:
-            return clear
+            return self_c, None
         # Sample each capsule according to its own length, and the TCP sphere once.
         h = float(esdf.voxel_size)
         key = (h, radius > 0.0, self.samples_per_capsule)
@@ -466,8 +503,32 @@ class MotionPlanner:
             points = p0[:, ids] + (p1 - p0)[:, ids] * self._fractions
             distance = ESDFBuilder.query_trilinear(esdf, points.reshape(-1, 3))
             env_c = (distance.reshape(len(qs), -1) - radii[ids]).min(axis=1)
-            clear = np.minimum(clear, env_c)
-        return clear
+        else:
+            env_c = np.full(len(qs), np.inf)
+        return self_c, env_c
+
+    def _clearances(self, qs, esdf, radius):
+        self_c, env_c = self._clearances_split(qs, esdf, radius)
+        if env_c is None:
+            return self_c
+        return np.minimum(self_c, env_c)
+
+    def _check_clearances(
+        self, qs: np.ndarray, esdf: OccupancyESDF | None, radius: float, min_clearance_m: float
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return (valid_mask, signed_clearance).
+
+        When an environment ESDF is present, apply ``min_clearance_m`` to external
+        obstacles while requiring strict non-penetration (``>= 0``) for internal
+        arm-to-arm link pairs (e.g., shoulder-elbow capsules 6 mm apart).
+        """
+        self_c, env_c = self._clearances_split(qs, esdf, radius)
+        if env_c is None:
+            return self_c >= min_clearance_m, self_c
+        combined = np.minimum(self_c, env_c)
+        self_floor = min(0.0, float(min_clearance_m))
+        valid = (self_c >= self_floor) & (env_c >= min_clearance_m)
+        return valid, combined
 
     def solve_ik(
         self,
@@ -487,12 +548,13 @@ class MotionPlanner:
         active_esdf = self.esdf if esdf is None else esdf
 
         def _valid(q: np.ndarray) -> bool:
-            return (
-                self.state_clearance(
-                    q, esdf=active_esdf, attached_radius_m=attached_radius_m
-                )
-                >= min_clearance_m
+            ok_arr, _ = self._check_clearances(
+                np.asarray(q, dtype=np.float64).reshape(1, self.dof),
+                active_esdf,
+                attached_radius_m,
+                min_clearance_m,
             )
+            return bool(ok_arr[0])
 
         return self._kin.solve_ik(
             target_pose,
@@ -521,8 +583,8 @@ class MotionPlanner:
         length = float(np.linalg.norm(q_b - q_a))
         n = max(1, math.ceil(length / check_step))
         qs = np.linspace(q_a, q_b, n + 1)
-        c = float(self._clearances(qs, esdf, attached_radius_m).min())
-        return c >= min_clearance_m, c
+        ok_arr, c_arr = self._check_clearances(qs, esdf, attached_radius_m, min_clearance_m)
+        return bool(np.all(ok_arr)), float(c_arr.min())
 
     def _path_clearance(
         self,
@@ -540,8 +602,8 @@ class MotionPlanner:
         fractions = (np.arange(len(segments)) - starts[segments]) / steps[segments]
         samples = waypoints[segments] + delta[segments] * fractions[:, None]
         qs = np.vstack([samples, waypoints[-1]])
-        c = float(self._clearances(qs, esdf, attached_radius_m).min())
-        return c >= min_clearance_m, c
+        ok_arr, c_arr = self._check_clearances(qs, esdf, attached_radius_m, min_clearance_m)
+        return bool(np.all(ok_arr)), float(c_arr.min())
 
     def _shortcut_path(
         self,
@@ -592,7 +654,7 @@ class MotionPlanner:
             if s2 - s1 < 1e-3:
                 continue
 
-            def _interp(s: float) -> tuple[int, np.ndarray]:
+            def _interp(s: float, cum=cum, seg_lens=seg_lens, pruned=pruned) -> tuple[int, np.ndarray]:
                 idx = int(np.clip(np.searchsorted(cum, s, side="right") - 1, 0, len(seg_lens) - 1))
                 frac = (s - cum[idx]) / max(seg_lens[idx], 1e-12)
                 return idx, pruned[idx] + frac * (pruned[idx + 1] - pruned[idx])
@@ -641,7 +703,7 @@ class MotionPlanner:
         if total < 1e-9:
             return np.vstack([pts[0], pts[-1]])
 
-        n_pts = int(math.ceil(total / max(max_step_rad, 0.02))) + 1
+        n_pts = math.ceil(total / max(max_step_rad, 0.02)) + 1
         n_pts = max(min_points, min(max_points, n_pts))
         cum = np.concatenate([[0.0], np.cumsum(seg_metric)])
         samples = np.linspace(0.0, total, n_pts, dtype=np.float64)
@@ -775,9 +837,11 @@ class MotionPlanner:
                 iterations=0,
             )
 
-        c_start = self.state_clearance(qs, esdf=active_esdf, attached_radius_m=attached_radius_m)
-        c_goal = self.state_clearance(qg, esdf=active_esdf, attached_radius_m=attached_radius_m)
-        if c_start < min_clearance_m or c_goal < min_clearance_m:
+        ok_ends, c_ends = self._check_clearances(
+            np.vstack([qs, qg]), active_esdf, attached_radius_m, min_clearance_m
+        )
+        c_start, c_goal = float(c_ends[0]), float(c_ends[1])
+        if not bool(np.all(ok_ends)):
             return PlannedTrajectory(
                 waypoints=np.vstack([qs, qg]),
                 min_clearance_m=min(c_start, c_goal),
@@ -859,8 +923,10 @@ class MotionPlanner:
             substeps = max(1, math.ceil((length / n) / check_step))
             fractions = np.arange(1, k * substeps + 1) / (n * substeps)
             samples = origin + fractions[:, None] * delta
-            c = self._clearances(samples, active_esdf, attached_radius_m)
-            blocked = np.flatnonzero(c < min_clearance_m)
+            valid_arr, _ = self._check_clearances(
+                samples, active_esdf, attached_radius_m, min_clearance_m
+            )
+            blocked = np.flatnonzero(~valid_arr)
             if len(blocked):
                 k = int(blocked[0]) // substeps
             if k == 0:

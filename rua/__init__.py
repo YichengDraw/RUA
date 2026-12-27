@@ -1,15 +1,16 @@
-"""RUA. Drop-in universal grasp and place engine with bounded agent programs."""
+"""RUA. Drop-in universal single-arm manipulation engine with bounded agent programs."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
-    "__version__",
     "Session",
     "UniversalGraspPlaceEngine",
+    "UniversalManipulationEngine",
+    "__version__",
     "compile_pipeline",
+    "list_hals",
     "make_hal",
     "register_hal",
-    "list_hals",
 ]
 
 
@@ -18,10 +19,10 @@ def __getattr__(name: str):
         from .sdk import Session
 
         return Session
-    if name == "UniversalGraspPlaceEngine":
-        from .engine import UniversalGraspPlaceEngine
+    if name in {"UniversalGraspPlaceEngine", "UniversalManipulationEngine"}:
+        from . import engine
 
-        return UniversalGraspPlaceEngine
+        return getattr(engine, name)
     if name == "compile_pipeline":
         from .program import compile_pipeline
 

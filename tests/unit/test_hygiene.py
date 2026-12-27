@@ -50,6 +50,9 @@ OPTIONAL_TOP_PACKAGES = {
     "grasp",
     "planning",
     "recovery",
+    "articulation",
+    "mating",
+    "nonprehensile",
     "sim",
     "hardware",
 }
@@ -60,6 +63,9 @@ ALLOWED_OPTIONAL_IMPORTS = {
     "grasp": {"scipy", "cv2", "shapely"},
     "planning": {"scipy", "mplib"},
     "recovery": {"scipy"},
+    "articulation": {"scipy"},
+    "mating": {"scipy"},
+    "nonprehensile": {"scipy"},
     "primitives": {"scipy"},
     "sim": {"scipy", "mujoco", "mani_skill", "gymnasium", "torch", "cv2"},
     "hardware": {"scipy", "rclpy", "sensor_msgs", "trajectory_msgs", "lerobot", "pyrealsense2"},
@@ -109,7 +115,17 @@ def violations(source: str, rel_path: str = "core.py"):
             root = name.split(".")[0]
             if root == "unittest" or root not in allowed_zone:
                 yield f"disallowed dependency {name} in zone {zone}"
-            if zone in ("perception", "grasp", "planning", "recovery", "calibration", "core") and root in SIM_MODULES:
+            if zone in (
+                "perception",
+                "grasp",
+                "planning",
+                "recovery",
+                "calibration",
+                "articulation",
+                "mating",
+                "nonprehensile",
+                "core",
+            ) and root in SIM_MODULES:
                 yield f"simulator privilege import {name} in zone {zone}"
 
         if isinstance(node, (ast.Name, ast.Attribute)):
@@ -141,7 +157,7 @@ def violations(source: str, rel_path: str = "core.py"):
 
 def test_active_tree():
     files = sorted(ACTIVE.rglob("*.py"))
-    assert 0 < len(files) < 80
+    assert 0 < len(files) < 120
     problems = {}
     for path in files:
         name = path.relative_to(ACTIVE).as_posix()
@@ -162,6 +178,9 @@ def test_active_tree():
         ("from unittest.mock import patch as replace", "sim/mujoco_hal.py"),
         ("import mujoco as m", "core.py"),
         ("import mujoco as m", "perception/scene.py"),
+        ("import mujoco as m", "articulation/screw_id.py"),
+        ("import mujoco as m", "mating/controller.py"),
+        ("import mujoco as m", "nonprehensile/pushing.py"),
         ("import mujoco as m", "sim/mujoco_hal.py"),  # eager top-level sim import forbidden
         ("from archive.legacy import rua", "core.py"),
         ("x = '/Users/alice/private_data'", "core.py"),

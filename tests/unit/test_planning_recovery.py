@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import os
 import time
+
 import numpy as np
 import pytest
 
 from rua import compile_pipeline
 from rua.hal import DummyTableHAL, RobotObservation
-from rua.planning import ESDFBuilder, MPLibPlanner, MotionPlanner
+from rua.planning import ESDFBuilder, MotionPlanner, MPLibPlanner
 from rua.primitives.manipulation import ManipulationRuntime, manipulation_registry
 from rua.rebind import as_source
 from rua.recovery import (
@@ -240,6 +241,36 @@ def test_motion_planner_direct_fast_path():
     assert traj.planning_s < 0.05
     np.testing.assert_allclose(traj.waypoints[0], q_start)
     np.testing.assert_allclose(traj.waypoints[-1], q_goal)
+
+
+def test_home_capsule_overlap_is_pair_specific_and_cannot_deepen():
+    from dataclasses import replace
+
+    arm = _make_6dof_arm()
+    home = np.zeros(arm.dof)
+    # Centers are 50 mm apart at home, with 4.31 mm of proxy overlap.
+    a, b = np.array([0.03, 0., 0.36]), np.zeros(3)
+    shoulder = LinkCapsule(0, a, a, 0.027155)
+    elbow = LinkCapsule(2, b, b, 0.027155)
+    morph = replace(arm, capsules=(shoulder, elbow), home_q=home)
+    planner = MotionPlanner(morph)
+    away, deeper = home.copy(), home.copy()
+    away[1], deeper[1] = -0.2, 0.01
+    assert planner.state_clearance(home) > 0
+    assert planner.plan(home, away).success
+    assert planner.state_clearance(deeper) < 0
+    assert not planner.plan(deeper, away, min_clearance_m=0.).success
+    assert planner.state_clearance(home, attached_radius_m=0.5) < 0
+
+    # A different capsule on the same link must not inherit the allowance.
+    other = replace(shoulder, radius=0.022)
+    extra = MotionPlanner(replace(morph, capsules=(shoulder, elbow, other)))
+    assert extra.state_clearance(home) == pytest.approx(0.000845)
+    # The same overlap across three links, and a deep home overlap, both block.
+    base = replace(shoulder, link_index=-1, p0=a + [0, 0, 0.14], p1=a + [0, 0, 0.14])
+    for first in (base, replace(shoulder, radius=0.04)):
+        blocked = MotionPlanner(replace(morph, capsules=(first, elbow)))
+        assert blocked.state_clearance(home) < 0
 
 
 def test_motion_planner_avoids_tall_divider_wall_and_carried_object():
@@ -969,6 +1000,40 @@ def test_sensor_boundary_and_unsmoothed_planner_fallback():
     assert result.planning_s > 0 and backend.last_error
 
 
+@pytest.mark.parametrize("directory", ["rethink_sawyer", "rethink_robotics_sawyer"])
+def test_sawyer_menagerie_alias(tmp_path, directory):
+    from benchmarks.baselines import resolve_mjcf
+
+    path = tmp_path / "mujoco_menagerie" / directory / "sawyer.xml"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    assert resolve_mjcf("Sawyer", mjcf_dir=tmp_path) == path
+
+
+@pytest.mark.parametrize("sampled", [True, False])
+def test_tendon_jaw_projects_both_encoders(sampled):
+    from dataclasses import replace
+
+    from benchmarks.gauntlet4_agent_dx import _JawHAL
+
+    arm = _make_6dof_arm()
+    hand = replace(arm.hand, hand_joint_indices=(6, 7), hand_actuator_indices=(6,),
+                   open_ctrl=np.array([255.]), closed_ctrl=np.zeros(1), min_aperture_m=0.,
+                   aperture_samples_m=np.array([0.08, 0., 0.04]) if sampled else None)
+    # Out-of-order samples and a reversed second slide distinguish the calibration
+    # from the symmetric fallback for uncalibrated slides.
+    direction = -1 if sampled else 1
+    positions = np.array([[0.04, -0.04], [0., 0.], [0.02, -0.02]])
+    metadata = {"hand_q_samples": positions} if sampled else {}
+    obs = _make_obs(np.r_[arm.home_q, 0.02, direction * 0.02],
+                    dq=np.r_[np.zeros(6), 0.01, direction * 0.01],
+                    effort=np.r_[np.zeros(6), 2., direction * 4.])
+    jaw = _JawHAL(DummyTableHAL(dof=8), replace(arm, hand=hand, metadata=metadata), obs)
+    assert jaw.latest.q[-1] == pytest.approx(0.04)
+    assert jaw.latest.dq[-1] == pytest.approx(0.02)
+    assert jaw.latest.effort[-1] == pytest.approx(3.)
+
+
 def test_signed_jaw_pair_receives_symmetric_recovery_without_single_width_index():
     from dataclasses import replace
 
@@ -987,6 +1052,7 @@ def test_signed_jaw_pair_receives_symmetric_recovery_without_single_width_index(
 
 def test_substep_peak_between_identical_control_samples():
     from types import SimpleNamespace
+
     from benchmarks.auditor import PhysicalAuditor
     from benchmarks.baselines import AuditedClock
 
@@ -1003,11 +1069,11 @@ def test_substep_peak_between_identical_control_samples():
             return _make_obs(action, timestamp_ns=self.tick * 2_000_000, control_hz=500.)
 
         def _ground_truth_audit(self):
-            body = dict(pos=[0., 0., 0.09 if self.tick == 11 else 0.03],
-                        quat=[1., 0., 0., 0.], linvel=[0.]*3, angvel=[0.]*3)
-            return dict(objects={"cube": body}, sim_time_s=self.tick / 500.,
-                        last_step_max_contact_force_n=56. if self.tick == 12 else 2.,
-                        last_step_max_penetration_m=0.003 if self.tick == 13 else 0.)
+            body = {"pos": [0., 0., 0.09 if self.tick == 11 else 0.03],
+                    "quat": [1., 0., 0., 0.], "linvel": [0.]*3, "angvel": [0.]*3}
+            return {"objects": {"cube": body}, "sim_time_s": self.tick / 500.,
+                    "last_step_max_contact_force_n": 56. if self.tick == 12 else 2.,
+                    "last_step_max_penetration_m": 0.003 if self.tick == 13 else 0.}
 
         def close(self):
             pass
@@ -1102,6 +1168,7 @@ def test_target_motion_is_one_shot_and_invalidated_by_camera_motion():
 
 def test_reacquisition_needs_two_fresh_visible_frames_below_five_mm():
     from types import SimpleNamespace
+
     from benchmarks.gauntlet3_recovery import LiveTrial
     from rua.hal.contract import CameraFrame
 
@@ -1139,6 +1206,7 @@ def test_reacquisition_needs_two_fresh_visible_frames_below_five_mm():
 def test_fixed_camera_corrections_publish_together(second_fails):
     from dataclasses import replace
     from threading import Event
+
     from rua.hal.contract import CameraFrame
 
     entered, release = Event(), Event()
@@ -1159,7 +1227,7 @@ def test_fixed_camera_corrections_publish_together(second_fails):
     cams = tuple(CameraFrame(k, None, np.full((2, 2), x, np.float32), np.eye(3), np.eye(4))
                  for k, x in (("left", .009), ("right", .012)))
     obs = replace(_make_obs(np.zeros(6)), cameras=cams)
-    samples = {c.name: dict(depth_frames=[c.depth_m], q_samples=[obs.q]) for c in cams}
+    samples = {c.name: {"depth_frames": [c.depth_m], "q_samples": [obs.q]} for c in cams}
     ctx = SkillContext(morphology=_make_6dof_arm(), camera_calibrator=Calibrator(),
                        metadata={"fixed_calibration_views": samples})
     strategy = RecoveryStrategy()
@@ -1184,16 +1252,16 @@ def test_fixed_camera_corrections_publish_together(second_fails):
 
 
 def test_gauntlet_report_keeps_suites_separate_and_counts_all_trials(tmp_path):
-    from benchmarks.auditor import write_report, verify_receipt
+    from benchmarks.auditor import verify_receipt, write_report
 
     rows = [
-        dict(suite="mujoco", method="A", scene="table", audit_status="scored", success=True,
-             camera_translation_mm=3.5, min_clearance_m=.005, perceive_ms=12.),
-        dict(suite="mujoco", method="A", scene="table", error="sensor failed", success=False),
-        dict(suite="maniskill", method="A", scene="table", native_success=True),
-        dict(suite="maniskill", method="A", scene="table", audit_status="unavailable"),
-        dict(suite="agent", method="B|C", scene="table", passed=True, composition_ok=True,
-             request_to_ready_s=2.5, request_to_action_s=2.7, adapt_s=.1),
+        {"suite": "mujoco", "method": "A", "scene": "table", "audit_status": "scored", "success": True,
+         "camera_translation_mm": 3.5, "min_clearance_m": .005, "perceive_ms": 12.},
+        {"suite": "mujoco", "method": "A", "scene": "table", "error": "sensor failed", "success": False},
+        {"suite": "maniskill", "method": "A", "scene": "table", "native_success": True},
+        {"suite": "maniskill", "method": "A", "scene": "table", "audit_status": "unavailable"},
+        {"suite": "agent", "method": "B|C", "scene": "table", "passed": True, "composition_ok": True,
+         "request_to_ready_s": 2.5, "request_to_action_s": 2.7, "adapt_s": .1},
     ]
     path = tmp_path / "trial.json"
     receipt = write_report(path, rows, "Suite checks", ("scene", "method"))
@@ -1212,11 +1280,13 @@ def test_gauntlet_report_keeps_suites_separate_and_counts_all_trials(tmp_path):
 def test_recovery_report_excludes_nominal_from_disturbance_rate(tmp_path):
     from benchmarks.auditor import write_report
 
-    rows = [dict(disturbance="nominal", method="ON", false_positives=0, success=True),
-            dict(disturbance="midair_drop", method="ON", true_relift=True, detected=True,
-                 success=True, recovered=True, detection_latency_ms=50.),
-            dict(disturbance="midair_drop", method="ON", true_relift=False, detected=False,
-                 success=False, recovered=False, detection_latency_ms=None)]
+    rows = [
+        {"disturbance": "nominal", "method": "ON", "false_positives": 0, "success": True},
+        {"disturbance": "midair_drop", "method": "ON", "true_relift": True, "detected": True,
+         "success": True, "recovered": True, "detection_latency_ms": 50.},
+        {"disturbance": "midair_drop", "method": "ON", "true_relift": False, "detected": False,
+         "success": False, "recovered": False, "detection_latency_ms": None},
+    ]
     data = write_report(tmp_path, rows, "Recovery", ("disturbance", "method"))["payload"]
     assert data["summary"][0]["false_positives"] == 0
     assert data["summary"][1]["true_relift_pct"] == 50.

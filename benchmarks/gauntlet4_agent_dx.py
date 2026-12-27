@@ -8,28 +8,31 @@ Mock runs exercise the controller and physics, but do not measure model quality.
 from __future__ import annotations
 
 import argparse
+import os
+import shlex
 from collections import defaultdict
 from dataclasses import replace
-import os
 from pathlib import Path
-import shlex
 from time import monotonic, monotonic_ns
 from types import SimpleNamespace
 
 import numpy as np
 
+from benchmarks.auditor import PhysicalAuditor, write_report
+from benchmarks.baselines import (
+    OpenLoopWaypointBaseline,
+    SensorHAL,
+    frame_digest,
+    make_mujoco,
+    resolve_mjcf,
+    run_mujoco,
+    seeds,
+)
 from rua import Session, UniversalGraspPlaceEngine
 from rua.primitives.manipulation import ManipulationRuntime
 from rua.providers import CodexCLIProvider, MockProvider, OpenAICompatibleProvider
 from rua.recovery import DisturbanceMonitor
 from rua.types import rodrigues
-
-from benchmarks.auditor import PhysicalAuditor, write_report
-from benchmarks.baselines import (
-    OpenLoopWaypointBaseline, SensorHAL, frame_digest, make_mujoco, resolve_mjcf,
-    run_mujoco, seeds,
-)
-
 
 ZONES = {"left": (0.38, 0.22), "right": (0.60, 0.22)}
 SCENARIOS = ("compose", "amend", "escalate")
@@ -154,8 +157,20 @@ class _JawHAL:
         self.fingers = np.asarray(hand.hand_joint_indices)
         if sensor.capabilities.dof != dof + 2 or sorted(self.fingers) != [dof, dof + 1]:
             raise ValueError("The Panda scene must expose two finger joints")
-        self.closed = np.asarray(hand.closed_ctrl)
-        travel = np.asarray(hand.open_ctrl) - self.closed
+        if len(hand.open_ctrl) == len(self.fingers):
+            self.closed = np.asarray(hand.closed_ctrl)
+            opened = np.asarray(hand.open_ctrl)
+        else:
+            # A single tendon command can drive both finger joints.
+            sampled = morph.metadata.get("hand_q_samples")
+            gaps = hand.aperture_samples_m
+            if sampled is not None and gaps is not None and len(gaps) > 1:
+                order = np.argsort(gaps)
+                self.closed, opened = np.asarray(sampled)[order[[0, -1]]]
+            else:
+                self.closed = np.zeros(len(self.fingers))
+                opened = np.full(len(self.fingers), hand.max_aperture_m / 2)
+        travel = opened - self.closed
         self.minimum = hand.min_aperture_m
         self.sign = np.sign(travel)
         # Physical travel comes from the two slide limits, independent of the
@@ -519,12 +534,15 @@ def main():
     for seed in seeds(args.seeds):
         pair = {}
         for scenario in SCENARIOS:
-            row = dict(scenario=scenario, seed=seed, provider=args.provider, composition_ok=False,
-                       success=False, request_to_ready_s=None, request_to_action_s=None, adapt_s=None)
+            row = {
+                "scenario": scenario, "seed": seed, "provider": args.provider,
+                "composition_ok": False, "success": False, "request_to_ready_s": None,
+                "request_to_action_s": None, "adapt_s": None,
+            }
             rows.append(row)
             try:
                 _episode(path, seed, scenario, args, row, pair if scenario == "compose" else None)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - Record every failed episode.
                 # Provider and OS errors can include keys, commands or local paths.
                 row.update(error=type(exc).__name__, success=False)
             print(scenario, seed, "composition", row["composition_ok"], "physical", row["success"],

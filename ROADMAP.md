@@ -2,6 +2,14 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md)
 
+## Released · `v1.1.0` — Industrial Mastery & Generalization Push
+
+### Zero-Shot Heavy-Arm & 4-Bar Linkage Generalization, Stabilized Bimanual Insertion & 9× Sharper Articulation (`seeds 400–404` / `400–402`)
+- **Zero-Shot KUKA `IIWA` Unlocked (`rua/recovery/monitor.py`, `rua/engine.py`, `benchmarks/baselines.py`, G1)**: Adaptive free-motion effort baselines for heavy arms and deadband 4-bar linkage full-closure + smooth release ramps unlock KUKA `IIWA` zero-shot (`0% -> 66.7%`, **`wiring+ 3/3 = 100%`**) on untouched holdout (`seeds 400–402`, 150 episodes, `0` errors), lifting calibrated wiring across all 6 working morphologies (`Panda, XArm7, Sawyer, Jaco, i2rt_yam, IIWA`) to **`18/18 (100%)`** and across all 10 robots from `50% -> 60%` (**+10.0 pp**).
+- **M5 Bimanual Mastery Upgrade (`rua/bimanual/coordinator.py`, `rua/mating/controller.py`, G9)**: Continuous-branch IK fallback (no random branch jumps mid-carry), quantile-trimmed socket rim localization, vertical rim-normal snap, and bounded compliant relaxation with 5× wedge backoff recovery lift overall dual-arm holdout (`seeds 400–404`, 60 eps) from `15/30 (50.0%)` -> **`19/30 (63.3%, +13.3 pp)`** vs `4/30 (13.3%)` single-arm (**+50.0 pp**, `0` collisions): **`stabilized_insert` jumps `10% -> 50%` (5×)** while cutting socket drift **-53%** (`15.7 -> 7.4 mm`) and tilt **5.5×** (`9.1° -> 1.7°`), and **`dual_carry` jumps `50% -> 70%`** (`Dual-Panda 5/5 = 100%` at `0.00°` tilt).
+- **9× Sharper Screw-Axis Articulation (`rua/articulation/screw_id.py`, G5)**: Shallow-sag straight-drawer guard prevents arm droop from hallucinating fake revolute circles, lifting `i2rt_yam` drawer from `40% -> 100% (5/5)`, `Panda + XArm7` to **`29/30 (96.7%)`** (doors **9/10 = 90%** vs `0/10` blind pull), and sharpening overall mean axis error from `7.7° -> 0.86°`.
+- **100% Multi-Provider Agentic Replanning & Upgraded ManiSkill (`G2, G8, G10`)**: `G10` hits **`22/22 (100.0%)`** across Mock (`10/10`), Codex `gpt-6.2-sol` (`6/6`), and DSH `deepseek-flash` (`6/6`) vs `9/22 (40.9%)` single-shot (**+59.1 pp**); `G2` ManiSkill jumps `70% -> 90%` (`StackCube 5/5`); `G8` DSH `deepseek-flash` jumps `0/3 -> 2/3 (66.7%)`; CI hardened with 777 unit tests (`+5` physics regressions) + deterministic SSE timing.
+
 ## Released · `v1.0.0` — Universal Single- & Dual-Arm Manipulation Engine
 
 ### Bimanual Engine (`M5`), Closed-Loop Agentic Runtime, Open-Vocab VFM & Offline Studio (`G9–G11` + `G1–G8` Upgrade)
@@ -38,11 +46,11 @@
   - **G2 Clutter & native tasks**: `88.0%` MuJoCo (`23.7×` faster planning than MPLib 0.1.1, `3.9×` lower force than top-down) and `85.0%` ManiSkill 3.0 (`6.1×` faster planning, 16 unseen YCB shapes).
   - **G3 Live recovery**: `40/40 (100%)` recovery across mid-air drop, knock, camera bump, and live rewiring (`50–200 ms` detection, `0` false alarms in 30 nominal trials).
 
-## Planned · `v1.1+`
+## Planned · `v1.2+`
 
 | Priority | Milestone | Verification Target |
 | --- | --- | --- |
-| 1 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
-| 2 | **Sub-millimetre side mating & stabilized bimanual insertion** | Close the ManiSkill 3.0 `PegInsertionSide-v1` / `PlugCharger-v1` horizon gap, raise G9 `bimanual_stabilize_insert` & `Dual-XArm7 dual_carry` to ≥80%, and improve `PullCubeTool-v1` / `PushT-v1` SE(2) planning. |
-| 3 | **Learned grasp synthesis & dense VFM grounding** | Paired evaluation of Contact-GraspNet and SigLIP2/SAM2 alongside the pure-geometry and CLIP paths on identical frames, noise, and step budgets. |
+| 1 | **Bimanual singularity avoidance, G6 Panda spiral & G8 workshop mastery (`v1.2.0`)** | Eliminate `Dual-XArm7 dual_carry` J3/J5 wrist singularities (target `>=80%`), raise `G6 Panda` spiral seating (`40% -> >=80%`), resolve `G8` drawer-confined peg grasp/mate failures (`>=80%`), and improve `G7` L-hook & ManiSkill non-prehensile tasks — verified on a fresh `seeds 500–504` holdout. |
+| 2 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
+| 3 | **Sub-millimetre side mating & dense VFM grounding** | Close the ManiSkill 3.0 `PegInsertionSide-v1` / `PlugCharger-v1` horizon gap and pair Contact-GraspNet / SigLIP2 / SAM2 alongside pure geometry and CLIP on identical frames and noise. |
 | 4 | **Dexterous multi-finger in-hand manipulation** | Tactile and finger-level in-hand reorientation extending `MorphologyAnalyzer` 3–5 digit hands into closed-loop regrasping. |

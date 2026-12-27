@@ -6,7 +6,7 @@ A shelf transfer illustrates the two entry points. Give [`UniversalGraspPlaceEng
 
 ## Module map and two-zone firewall
 
-The `v1.0.0` package contains **74 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
+The `v1.1.0` package contains **74 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
 
 | Zone | Files | Responsibility |
 | --- | ---: | --- |
@@ -84,7 +84,7 @@ The planner first tests a direct joint path. When blocked, RRT-Connect grows two
 
 The G3 runner fixes the pinch and wrist orientation, adds a sensor-based target reacquisition step after a knock and controls the single retry. Those results apply to that configuration.
 
-## Universal manipulation modes (`v1.0.0`)
+## Universal manipulation modes (`v1.1.0`)
 
 `UniversalManipulationEngine` (backwards-compatible alias `UniversalGraspPlaceEngine`) unifies four single-arm zero-privilege manipulation modes over the same `RobotHAL`, morphology, ESDF planner, and bounded DSL runtime, while `BimanualCoordinator`, `AgenticSession`, `OpenVocabGrounder`, and `rua studio` extend RUA to dual-arm coordination, closed-loop agentic replanning, open-vocabulary grounding, and offline cryptographic receipt inspection:
 

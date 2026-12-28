@@ -2,6 +2,14 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md)
 
+## Released · `v1.3.0` — 8/10 Arms Unlocked, Zero-Privilege `PegInsertionSide-v1`, 90% Bimanual & `rua inspect` CLI
+
+### Elastic-Tendon 2F-85 Unlock, In-Bore Regrip Side Mating, 90% Bimanual & 100% Core/Agentic Sweeps (`seeds 600–604` / `600–602`, commit `cb0bf60`)
+- **8/10 Arms Unlocked Zero-Shot (`rua/sim/mujoco_hal.py`, `rua/morphology/hand.py`, G1)**: Bounding only the proportional clamping torque on unactuated-spring elastic tendons (`2.25 * k_tendon`) before subtracting critical damping—paired with passive spring feedforward gated by `_finger_reduced` (`kp < stiffness - 1e-6`)—unlocks **`UR5e` (`0/9 -> 7/9 = 77.8%`, `camera+ 3/3 = 100%`)** and **`Kinova3` (`1/9 -> 4/9 = 44.4%`)** with **zero regressions** across all 6 existing arms (`Panda / IIWA / XArm7 / Sawyer / i2rt_yam` all **9/9 = 100%**, `Jaco 8/9`). All-10-robot calibrated success jumps **+15.5 pp** (`55.6% -> 71.1%`, `0` errors; **88.9%** across the 8 physically graspable arms). Co-planar split-pad sibling merging in `hand.py` centers dual-strip jaws (`unitree_z1`), while `agilex_piper` (`1.12 N < 1.37 N` cube weight) and `unitree_z1` (`46°` scissor-wedge) hardware limits remain transparently documented.
+- **First-Ever Zero-Privilege `PegInsertionSide-v1` Unlock (`rua/mating/spiral_search.py`, `rua/mating/controller.py`, `rua/engine.py`, G6)**: Unoccluded world-frame front-face RGB-D cavity localization (`refine_socket_entry_from_face_cameras`), COM-balanced full-clamp grasp on long horizontal shafts (eliminating `24°–42°` cantilever droop), and full-stroke in-bore regrip-and-seat past the gripper housing stop unlock ManiSkill 3.0 **`PegInsertionSide-v1` (`0% -> 40.0% = 2/5`)** on untouched holdout `seeds 600–604`, while **`G6-MJ Panda` hits `5/5 (100%)`** (`G6-MJ 7/10 = 70%` vs `0/10` open-loop).
+- **All-Time Records Across M5 Bimanual, M4 ManiSkill & Core Sweeps (`G3–G5, G7, G9–G11`)**: `G9` dual-arm reaches **27/30 (90.0%, +10.0 pp vs `v1.2.0`)** vs `3/30` single-arm (**+80.0 pp**, `0` collisions: **`handoff 10/10`**, **`dual_carry 10/10` at `0.00°`**, **`stabilized_insert 7/10`**); `G7-MS` reaches **18/30 (60.0%, +10.0 pp)** (`PokeCube 4/5`, `PullCubeTool 2/5`); **`G3` recovery 20/20 (100%)**, **`G4` DX 33/33 (100%)**, **`G10` agentic 22/22 (100%)** vs `4/22 (18.2%)` single-shot (**+81.8 pp**); **`G5` 36/45 (80.0%, doors +66.7 pp)**; `G11` CLIP VFM **+10.0 pp** YCB top-1 / **+13.3 pp** pick; `G8` Mock doubles (`20% -> 40%`) & Codex holds `2/3 (66.7%)`.
+- **Developer Tooling & CI Hardening (`rua/cli.py`, `tests/unit/`)**: Added zero-config `rua inspect <robot.xml|.urdf> [--json]` single/dual-arm morphology inspector CLI and 5 new regression tests (**790 non-MuJoCo + 11 MuJoCo + 23 AST firewall tests passing**).
+
 ## Released · `v1.2.0` — Bimanual, Counterbore Mating, Workshop & Tool-Use Frontier Breakthroughs
 
 ### 80% Bimanual Mastery, 93% MuJoCo / 50% ManiSkill Non-Prehensile & Doubled Tendon Mating (`seeds 500–504` / `500–502`, commit `4435af6`)
@@ -54,11 +62,11 @@
   - **G2 Clutter & native tasks**: `88.0%` MuJoCo (`23.7×` faster planning than MPLib 0.1.1, `3.9×` lower force than top-down) and `85.0%` ManiSkill 3.0 (`6.1×` faster planning, 16 unseen YCB shapes).
   - **G3 Live recovery**: `40/40 (100%)` recovery across mid-air drop, knock, camera bump, and live rewiring (`50–200 ms` detection, `0` false alarms in 30 nominal trials).
 
-## Planned · `v1.3+`
+## Planned · `v1.4+`
 
 | Priority | Milestone | Verification Target |
 | --- | --- | --- |
 | 1 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
-| 2 | **Sub-millimetre ManiSkill side mating & `PushT-v1`** | Close the ManiSkill 3.0 `PegInsertionSide-v1` / `PlugCharger-v1` tight-horizon gap (`PlugCharger` `2/5` on dev `0–4`, `0/5` on `500–504` holdout), add closed-loop T-block SE(2) planar pushing for `PushT-v1`, and tighten `G8` drawer-confined peg grasp reliability on unseen seeds. |
+| 2 | **Higher-rate ManiSkill side mating & `PushT-v1`** | Push ManiSkill 3.0 `PegInsertionSide-v1` (`40% -> 80%+`) and `PlugCharger-v1` (`2/5` dev, `0/5` holdout) via closed-loop visual-servoing slot alignment, add SE(2) planar pushing for `PushT-v1`, and improve `Kinova3` camera/wiring robustness (`4/9 -> 8/9+`). |
 | 3 | **Dense VFM grounding & learned grasp priors** | Pair Contact-GraspNet / SigLIP2 / SAM2 alongside pure geometry and CLIP on identical noisy RGB-D frames in `G11`. |
 | 4 | **Dexterous multi-finger in-hand manipulation** | Tactile and finger-level in-hand reorientation extending `MorphologyAnalyzer` 3–5 digit hands into closed-loop regrasping. |

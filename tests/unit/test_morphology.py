@@ -141,3 +141,34 @@ def test_coupled_slides_share_one_positive_open_control():
     np.testing.assert_allclose(hand.open_ctrl, [0.035])
     np.testing.assert_allclose(hand.closed_ctrl, [0.0])
     np.testing.assert_allclose(hand.tcp_at(0.05), [0, 0, 0.10], atol=1e-10)
+
+
+def test_split_pad_sibling_geoms_merge_tcp_and_pad_width():
+    # Two co-planar split pads mounted side-by-side along X on each jaw body
+    # (like Unitree Z1's pad_1/pad_2) must merge so TCP stays centered at x=0
+    # and pad_width reflects the full combined contact strip.
+    half_strip = np.array([
+        [x, y, z]
+        for x in (-0.010, 0.010)
+        for y in (-0.002, 0.002)
+        for z in (-0.008, 0.008)
+    ])
+    samples = [
+        {
+            (1, 0): half_strip + [-0.015, -(q + 0.002), 0.10],
+            (1, 1): half_strip + [+0.015, -(q + 0.002), 0.10],
+            (2, 0): half_strip + [-0.015, +(q + 0.002), 0.10],
+            (2, 1): half_strip + [+0.015, +(q + 0.002), 0.10],
+        }
+        for q in np.linspace(0.0, 0.030, 7)
+    ]
+    hand = classify_hand_topology(
+        sweep_samples=samples,
+        hand_joint_indices=(0, 1),
+        hand_actuator_indices=(0,),
+        joint_types=("prismatic",) * 2,
+        ctrl_bounds=(np.zeros(1), np.array([0.030])),
+    )
+    assert hand.kind == "parallel_jaw"
+    assert abs(hand.tcp_offset[0]) < 1e-6
+    assert hand.pad_width_m == pytest.approx(0.050, abs=1e-4)

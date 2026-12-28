@@ -19,7 +19,11 @@ from benchmarks.baselines import BudgetExceeded, SensorHAL, error_row, seeds
 from benchmarks.gauntlet2_clutter import MANI_STEP_RAD
 from benchmarks.gauntlet5_articulated import check_initial, mujoco_trials, settle
 from rua.engine import UniversalManipulationEngine
-from rua.mating import SocketEntryPose, estimate_socket_entry_from_cloud
+from rua.mating import (
+    SocketEntryPose,
+    estimate_socket_entry_from_cloud,
+    refine_socket_entry_from_face_cameras,
+)
 from rua.morphology import MorphologyAnalyzer
 from rua.perception import ScenePerceiver
 from rua.sim import ManiSkillHAL, RealisticDepthNoise
@@ -299,6 +303,12 @@ def _run_native(engine, row, goal_xyz, max_steps):
         entry, axis = estimate_socket_entry_from_cloud(
             sock_pts, insert_axis_hint=hint, paired_slots=not side,
         )
+        if side:
+            refined = refine_socket_entry_from_face_cameras(
+                engine.hal.observe().cameras, entry, axis, paired_slots=False,
+            )
+            if refined is not None:
+                entry = refined
     except (LookupError, ValueError, np.linalg.LinAlgError) as exc:
         row.update(reason=f"localization failed: {exc}", controller_completed=False,
                    spiral_points_searched=0, wedge_recoveries=0)

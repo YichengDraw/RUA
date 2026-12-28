@@ -338,14 +338,56 @@ def _measure_two_jaw(
             or np.linalg.norm(displacement - move) < 1e-5
         ])
 
+    # Merge co-planar split-pad sibling geoms mounted on the same jaw body
+    # (e.g., dual-strip pads sharing one jaw face) so TCP lateral centering
+    # and pad width reflect the combined contact patch.
+    def _pad_group(patch: Any) -> list[Any]:
+        if not isinstance(patch, tuple):
+            return [patch]
+        p_move = delta[keys.index(patch)]
+        p_pts = first[patch] @ basis
+        p_zmin, p_zmax = float(p_pts[:, 2].min()), float(p_pts[:, 2].max())
+        p_ymin, p_ymax = float(p_pts[:, 1].min()), float(p_pts[:, 1].max())
+        group = [patch]
+        for k, move in zip(keys, delta):
+            if k == patch or not isinstance(k, tuple) or k[0] != patch[0]:
+                continue
+            if float(np.linalg.norm(move - p_move)) >= 1e-5:
+                continue
+            k_pts = first[k] @ basis
+            if (
+                abs(float(k_pts[:, 2].min()) - p_zmin) <= 0.006
+                and abs(float(k_pts[:, 2].max()) - p_zmax) <= 0.006
+                and abs(float(k_pts[:, 1].min()) - p_ymin) <= 0.006
+                and abs(float(k_pts[:, 1].max()) - p_ymax) <= 0.006
+            ):
+                group.append(k)
+        return group
+
+    left_group, right_group = _pad_group(left), _pad_group(right)
+    if (len(left_group) > 1 or len(right_group) > 1) and not fixed:
+        # Re-center the forward axis on the combined split pads so lateral
+        # pad pairing does not tilt the jaw basis.
+        lp0 = np.vstack([first[k] for k in left_group]).mean(axis=0)
+        lp1 = np.vstack([last[k] for k in left_group]).mean(axis=0)
+        rp0 = np.vstack([first[k] for k in right_group]).mean(axis=0)
+        rp1 = np.vstack([last[k] for k in right_group]).mean(axis=0)
+        c_comb = 0.25 * (lp0 + lp1 + rp0 + rp1)
+        z_comb = c_comb - float(np.dot(c_comb, jaw)) * jaw
+        if float(np.linalg.norm(z_comb)) > 0.004:
+            forward = normalize(z_comb)
+            jaw = _orthogonal_unit(jaw, forward)
+            cross = normalize(np.cross(jaw, forward))
+            basis = np.column_stack((cross, jaw, forward))
+
     gaps: list[float] = []
     depths: list[float] = []
     widths: list[float] = []
     tcps: list[np.ndarray] = []
 
     for data in sweep_samples:
-        low = data[left] @ basis
-        high = data[right] @ basis
+        low = np.vstack([data[k] for k in left_group]) @ basis
+        high = np.vstack([data[k] for k in right_group]) @ basis
         end = min(float(low[:, 2].max()), float(high[:, 2].max()))
         span_z = min(float(np.ptp(low[:, 2])), float(np.ptp(high[:, 2])))
         depth = float(np.clip(0.5 * span_z if span_z > 1e-4 else 0.010, 0.004, 0.012))

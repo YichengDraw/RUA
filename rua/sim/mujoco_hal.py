@@ -1500,16 +1500,30 @@ class MuJoCoHAL:
         native = m.dof_damping[self._finger_v] - self._bias[a, 2] * self._gear[a] ** 2
         dt = float(m.opt.timestep)
         # A spring coupled to an unactuated joint introduces an additional
-        # oscillatory mode. Use the arm bandwidth for such compliant drives.
-        elastic = set()
+        # oscillatory mode. Bound its stiffness and proportional clamping torque
+        # while compensating passive spring load so elastic tendons grip cleanly
+        # without inverting passive inner links.
+        elastic: dict[int, float] = {}
         for t in np.flatnonzero(m.tendon_stiffness > 0):
+            k_t = float(m.tendon_stiffness[t])
             start = m.tendon_adr[t]
             for w in range(start, start + m.tendon_num[t]):
                 if int(m.wrap_type[w]) == mj.mjtWrap.mjWRAP_JOINT:
-                    elastic.add(int(m.wrap_objid[w]))
-        wn = np.where(np.isin(j, list(elastic)), 45., 0.5 / dt)
+                    jid = int(m.wrap_objid[w])
+                    elastic[jid] = max(elastic.get(jid, 0.0), k_t)
+        wn = np.where(np.isin(j, list(elastic)), min(130.0, 0.45 / dt), 0.5 / dt)
         kp = np.minimum(stiffness, mass * wn**2 + native / dt)
         self._finger_kp = kp
+        self._finger_reduced = kp < stiffness - 1e-6
+        self._finger_tau_limit = np.array(
+            [
+                (2.25 * elastic[int(jj)])
+                if (int(jj) in elastic and not m.actuator_forcelimited[aa])
+                else np.inf
+                for aa, jj in zip(a, j)
+            ],
+            dtype=np.float64,
+        )
         self._finger_damping = np.maximum(
             0., np.minimum(1.7 * np.sqrt(mass * kp), 0.45 * mass / dt) - native
         )
@@ -1993,7 +2007,13 @@ class MuJoCoHAL:
             b0, b1 = self._bias[a, :2].T
             gear = self._gear[a]
             pos, vel = d.qpos[self._finger_q], d.qvel[self._finger_v]
-            tau = self._finger_kp * (target[a] - pos) - self._finger_damping * vel
+            p_tau = np.clip(
+                self._finger_kp * (target[a] - pos),
+                -self._finger_tau_limit,
+                self._finger_tau_limit,
+            )
+            ff = (d.qfrc_bias[self._finger_v] - d.qfrc_passive[self._finger_v]) * self._finger_reduced
+            tau = p_tau - self._finger_damping * vel + ff
             u[a] = (tau / gear - b0 - b1 * gear * pos) / self._gain[a]
         a = self._motor_cables
         if a.size:

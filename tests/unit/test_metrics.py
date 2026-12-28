@@ -363,3 +363,55 @@ def test_compile_repair_catches_binding_errors_and_respects_zero_retries():
     assert not off["success"] and off["error"] == "ProgramError"
     assert off["requests"][0]["compile_attempts"] == 1
     assert "compile_repairs" not in off["requests"][0]
+
+
+def test_cli_inspect_urdf_human_and_json(tmp_path, capsys):
+    urdf = tmp_path / "mini_arm.urdf"
+    urdf.write_text(
+        """<robot name="mini_arm">
+  <link name="base_link"/>
+  <link name="link1"><collision><geometry><cylinder radius="0.03" length="0.25"/></geometry></collision></link>
+  <link name="link2"><collision><geometry><cylinder radius="0.025" length="0.25"/></geometry></collision></link>
+  <link name="hand"><collision><geometry><box size="0.04 0.06 0.04"/></geometry></collision></link>
+  <link name="left_finger"><collision><origin xyz="0 0.02 0.05"/><geometry><box size="0.02 0.01 0.05"/></geometry></collision></link>
+  <link name="right_finger"><collision><origin xyz="0 -0.02 0.05"/><geometry><box size="0.02 0.01 0.05"/></geometry></collision></link>
+  <joint name="j1" type="revolute">
+    <parent link="base_link"/><child link="link1"/>
+    <origin xyz="0 0 0.1"/><axis xyz="0 0 1"/>
+    <limit lower="-2.5" upper="2.5" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="j2" type="revolute">
+    <parent link="link1"/><child link="link2"/>
+    <origin xyz="0 0 0.25"/><axis xyz="0 1 0"/>
+    <limit lower="-1.8" upper="1.8" effort="50" velocity="2.0"/>
+  </joint>
+  <joint name="wrist_fixed" type="fixed">
+    <parent link="link2"/><child link="hand"/><origin xyz="0 0 0.25"/>
+  </joint>
+  <joint name="finger_left" type="prismatic">
+    <parent link="hand"/><child link="left_finger"/>
+    <origin xyz="0 0 0.02"/><axis xyz="0 1 0"/>
+    <limit lower="0.0" upper="0.04" effort="20" velocity="0.2"/>
+  </joint>
+  <joint name="finger_right" type="prismatic">
+    <parent link="hand"/><child link="right_finger"/>
+    <origin xyz="0 0 0.02"/><axis xyz="0 -1 0"/>
+    <limit lower="0.0" upper="0.04" effort="20" velocity="0.2"/>
+  </joint>
+</robot>
+"""
+    )
+    assert main(["inspect", str(urdf), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["name"] == "mini_arm"
+    assert payload["dof"] == 2
+    assert payload["hand"]["kind"] == "parallel_jaw"
+    assert payload["hand"]["max_aperture_m"] > 0.03
+
+    assert main(["inspect", str(urdf)]) == 0
+    text = capsys.readouterr().out
+    assert "Robot: mini_arm (2-DoF arm" in text
+    assert "parallel_jaw" in text
+
+    assert main(["inspect", str(tmp_path / "missing.urdf")]) == 2
+    assert "file not found" in capsys.readouterr().err

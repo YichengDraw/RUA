@@ -1153,3 +1153,70 @@ def test_side_entry_restores_vertical_midpoint_from_front_bezel_slab():
     )
     assert axis[0] > 0.99
     assert entry[2] == pytest.approx(0.5 * (0.053 + 0.153), abs=0.002)
+
+
+def test_face_camera_refines_off_center_side_cavity():
+    from rua.mating import refine_socket_entry_from_face_cameras
+
+    entry = np.array([0.0, 0.10, 0.12])
+    u, v, n = orthonormal_basis(np.array([0.0, 1.0, 0.0]))
+    # Fixed world camera viewing the front face from 0.45 m away along +Y.
+    cam_pose = Transform(entry - 0.45 * n, np.column_stack((u, v, n)))
+    K = np.array([[225.0, 0.0, 64.0], [0.0, 225.0, 64.0], [0.0, 0.0, 1.0]])
+    y, x = np.mgrid[-64:64, -64:64]
+    depth = np.zeros(x.shape, np.float32)
+    rgb = np.full((*x.shape, 3), 210, np.uint8)
+    # 2 mm/pixel at 0.45 m depth. Front face spans +/-90 mm; bore offset by (+30 mm, +16 mm).
+    depth[(abs(x) <= 45) & (abs(y) <= 45)] = 0.450
+    bore = (abs(x - 15) <= 6) & (abs(y + 8) <= 6)
+    depth[bore] = 0.560
+    rgb[bore] = 35
+    frame = CameraFrame("base_camera", rgb, depth, K, cam_pose.as_matrix(), frame="world")
+    refined = refine_socket_entry_from_face_cameras([frame], entry, n, paired_slots=False)
+    assert refined is not None
+    expected = entry + 0.030 * u + 0.016 * (-v if v[2] < 0 else v)
+    # Image +x aligns with u (+0.030), image -y aligns with world +Z (+0.016).
+    assert abs(refined[0] - (entry[0] + 0.030 * u[0])) < 0.003
+    assert abs(refined[2] - (entry[2] + 0.016)) < 0.003
+
+
+def test_deep_side_mating_performs_in_bore_regrip_past_housing_stop():
+    class HousingStopSideHAL(MockHAL):
+        """Side-insertion stage where the hand housing stops at 55 mm until regripped."""
+
+        def __init__(self):
+            super().__init__(dx=0.0, dy=0.0, side=True, effort=False, floor=0.14)
+            self.housing_limit = self.surface[0] + 0.055
+            self.regrip_opened = False
+            self.regrip_retracted = False
+
+        def step(self, action, *, mode="joint_pos"):
+            cmd = action.copy()
+            x_cur = float(self.q[self.arm[0]])
+            x_cmd = float(cmd[self.arm[0]])
+            f_open = float(cmd[self.fingers[0]]) > 0.05
+            if f_open and x_cur >= self.housing_limit - 0.005:
+                self.regrip_opened = True
+            if self.regrip_opened and f_open and x_cmd < self.housing_limit - 0.030:
+                self.regrip_retracted = True
+            if not self.regrip_retracted:
+                # Cap wrist progress at the fixture face until jaws open and retract.
+                cmd[self.arm[0]] = min(x_cmd, self.housing_limit)
+            else:
+                cmd[self.arm[0]] = min(x_cmd, self.housing_limit)
+            self.commands.append(action.copy())
+            self.q = cmd.copy()
+            self.history.append(self.q.copy())
+            return self.observe()
+
+    hal = HousingStopSideHAL()
+    entry = SocketEntryPose(
+        hal.entry.p, hal.entry.R, hal.surface, paired_slots=False, transit_step_rad=0.40,
+    )
+    trace = CompliantMatingController(hal.chain, hal.morphology).execute(
+        hal, entry, insert_axis=hal.n, target_depth_m=0.095,
+        search_radius_m=0.010, release_after=False, max_steps=120,
+    )
+    assert trace.success, trace.reason
+    assert hal.regrip_opened and hal.regrip_retracted
+    assert trace.insertion_depth_m >= 0.090

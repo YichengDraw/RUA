@@ -200,16 +200,18 @@ class _Servo:
         scale = max(1., float(np.max(np.abs(delta) / limits)))
         return self.q + delta / scale
 
-    def align(self, standoff: Transform) -> None:
+    def align(self, standoff: Transform, *, coarse: bool = False) -> None:
         goal = _mating_ik(self.chain, standoff, self.q, self.tcp, restarts=3)
         if goal is None:
             raise _Stopped("ik_unreachable")
+        tol_d = 0.002 if coarse else 0.0003
+        tol_a = 0.02 if coarse else 0.01
         for _ in range(20):
             prev = self.pose.p
             self.step(self.limited(goal, self.transit_limits), self.closed)
             distance = np.linalg.norm(self.pose.p - standoff.p)
             angle = np.linalg.norm(rot_to_rotvec(self.pose.R @ standoff.R.T))
-            if distance < 0.0003 and angle < 0.01:
+            if distance < tol_d and angle < tol_a:
                 break
             change = np.linalg.norm(self.pose.p - prev)
             if distance < 0.006 and angle < 0.04 and (
@@ -265,26 +267,32 @@ class _Servo:
 
     def move(
         self, p: np.ndarray, R: np.ndarray, *, opened: bool = False, guarded: bool = False,
-        transit: bool = False,
+        transit: bool = False, fast_bore: bool = False,
     ) -> None:
         """Move to a visual correction or issue one rate-limited contact probe."""
         goal = _mating_ik(self.chain, Transform(p + self.bias, R), self.q, self.tcp)
         if goal is None:
             raise _Stopped("ik_unreachable")
+        grip = self.opened if opened else self.closed
         if transit:
             # One wrist measurement can require multiple bounded joint steps.
             ticks = int(np.ceil(np.max(abs(goal - self.q) / self.transit_limits)))
             for _ in range(ticks):
-                self.step(self.limited(goal, self.transit_limits), self.closed)
+                self.step(self.limited(goal, self.transit_limits), grip)
             return
-        goal = self.limited(goal, self.limits)
-        grip = self.opened if opened else self.closed
+        lim = np.minimum(self.transit_limits, 0.35) if fast_bore else self.limits
+        goal = self.limited(goal, lim)
         self.step(goal, grip)
-        if guarded and self.cmd_step > 0 and self.obs_step < 0.5 * self.cmd_step:
+        need_hold = (
+            guarded and self.cmd_step > 0
+            and self.obs_step < (0.0015 if fast_bore else 0.5 * self.cmd_step)
+            and self.obs_step < 0.5 * self.cmd_step
+        )
+        if need_hold:
             # Hold the same command to distinguish a slow servo from a hard
             # stop. Measure the entire response to this one requested advance.
             demand, travel = self.cmd_step, self.obs_step
-            for _ in range(3):
+            for _ in range(1 if fast_bore else 3):
                 self.step(goal, grip)
                 travel += self.obs_step
                 if travel >= 0.5 * demand or abs(self.obs_step) < min(0.00003, 0.05 * demand):
@@ -397,6 +405,7 @@ class CompliantMatingController:
         searched = recoveries = 0
         engagement = np.zeros(2)
         depth = 0.0
+        regrip_shift = 0.0
         success = False
         tilt = 0.0
         timings_ms = {}
@@ -420,9 +429,12 @@ class CompliantMatingController:
                 round(axial() - contact_axial, 6), 0.0, float(np.linalg.norm(plane.T @ servo.error))
             )
 
-        def shaft_binding(depth: float) -> bool:
+        def shaft_binding(depth: float, *, fast: bool = False) -> bool:
             # Once the tip is inside, lateral resistance alone can indicate a
             # wedge even while the wrist is still moving down.
+            if fast:
+                return (round(depth, 6) >= monitor.drop_threshold_m and servo.cmd_step > 0
+                        and servo.obs_step < 0.0015)
             return (round(depth, 6) >= monitor.drop_threshold_m and servo.cmd_step > 0
                     and (servo.obs_step < 0.25 * servo.cmd_step
                          or np.linalg.norm(plane.T @ servo.error) > 0.002))
@@ -446,8 +458,8 @@ class CompliantMatingController:
             R_seat = relaxed
             backoff = depth - 0.003
             for _ in range(8):
-                servo.move(origin + plane @ offset + backoff * n, R_seat)
-                depth = capture_depth()
+                servo.move(origin + plane @ offset + (backoff - regrip_shift) * n, R_seat)
+                depth = capture_depth() + regrip_shift
                 if depth <= backoff + 0.00004:
                     break
             if depth > backoff + 0.001:
@@ -457,7 +469,8 @@ class CompliantMatingController:
 
         try:
             # Settle at the standoff before using small tracking errors as contact.
-            servo.align(Transform(p - STANDOFF_M * n, R))
+            deep_task = side and target_depth_m > 0.05
+            servo.align(Transform(p - STANDOFF_M * n, R), coarse=deep_task)
             if side and enable_spiral_search and servo.obs.cameras:
                 t = perf_counter()
                 p = servo.refine_entry(entry_pose)
@@ -470,7 +483,7 @@ class CompliantMatingController:
             free_step = 0.020 if side else 0.010
             while axial() < -guard:
                 advance = min(-guard + (0.001 if side else 0.003), axial() + free_step)
-                servo.move(p + advance * n, R)
+                servo.move(p + advance * n, R, fast_bore=deep_task)
                 if servo.cmd_step > 0 and servo.obs_step <= 0.0001:
                     # Confirm an unexpectedly high surface under the guard.
                     break
@@ -604,17 +617,23 @@ class CompliantMatingController:
             reason = "seated"
             min_depth = (0.875 if compliant or not side else 0.70) * target_depth_m
             resumed_spiral = False
+            regripped = False
             shallow_wedges = 0
-            while depth < target_depth_m - 0.0001:
+            while depth < target_depth_m + (0.025 if regripped else 0.0) - 0.0001:
                 if compliant:
                     # Follow the constrained shaft smoothly. Servo lag can
                     # otherwise integrate into a large sideways command.
                     measured = plane.T @ (servo.pose.p - origin)
                     offset += 0.6 * (measured - offset)
-                step = SIDE_SEATING_STEP_M if side and round(depth, 6) >= 0.005 else SEATING_STEP_M
-                goal = min(target_depth_m, depth + step)
-                servo.move(origin + plane @ offset + goal * n, R_seat, guarded=True)
-                depth = capture_depth()
+                deep_side = deep_task and round(depth, 6) >= 0.006
+                step = (0.028 if deep_side else SIDE_SEATING_STEP_M) if side and round(depth, 6) >= 0.005 else SEATING_STEP_M
+                goal_limit = target_depth_m + (0.025 if regripped else 0.0)
+                goal = min(goal_limit, depth + step)
+                servo.move(
+                    origin + plane @ offset + (goal - regrip_shift) * n,
+                    R_seat, guarded=True, fast_bore=deep_side,
+                )
+                depth = capture_depth() + regrip_shift
                 lateral = plane.T @ servo.error
                 if (
                     round(depth, 6) >= min_depth
@@ -623,8 +642,38 @@ class CompliantMatingController:
                 ):
                     reason = "bottom_out"
                     break
-                if shaft_binding(depth) or monitor.detect_wedge(
-                    servo.obs_step, servo.cmd_step, float(np.linalg.norm(servo.error)), servo.effort
+                if (
+                    deep_task and not regripped
+                    and depth >= 0.35 * target_depth_m
+                    and servo.cmd_step > 0 and servo.obs_step < 0.0015
+                ):
+                    # Long shaft is guided inside the bore while the gripper
+                    # housing reached the fixture front face. Open, retract
+                    # along the exposed tail, re-clamp, and push home.
+                    regripped = True
+                    shift_m = min(0.065, max(0.050, target_depth_m - depth + 0.020))
+                    cur_p = servo.pose.p.copy()
+                    servo.holding = False
+                    hold_q = servo.q.copy()
+                    servo.step(hold_q, servo.opened)
+                    retract_p = cur_p - shift_m * n
+                    for _ in range(8):
+                        servo.move(retract_p, R_seat, opened=True, transit=True)
+                        if float((cur_p - servo.pose.p) @ n) >= shift_m - 0.010:
+                            break
+                    hold_q = servo.q.copy()
+                    for _ in range(2):
+                        servo.step(hold_q, servo.closed)
+                    if servo.obs.gripper_width_m is not None:
+                        servo.held_gap = float(servo.obs.gripper_width_m[0])
+                        servo.holding = servo.min_gap < servo.held_gap < servo.max_gap
+                    regrip_shift = float((cur_p - servo.pose.p) @ n)
+                    depth = capture_depth() + regrip_shift
+                    continue
+                if shaft_binding(depth, fast=deep_side) or (
+                    not deep_side and monitor.detect_wedge(
+                        servo.obs_step, servo.cmd_step, float(np.linalg.norm(servo.error)), servo.effort
+                    )
                 ):
                     if (not side and enable_spiral_search and not resumed_spiral
                             and depth < 0.010):
@@ -655,7 +704,7 @@ class CompliantMatingController:
             # jaws closed. A blocked, elastic wrist can spring back here.
             # Hold this unloaded pose while opening to avoid tipping the peg.
             servo.move(servo.pose.p, servo.pose.R)
-            depth = capture_depth()
+            depth = capture_depth() + regrip_shift
             if round(depth, 6) < min_depth or not engaged():
                 raise _Stopped("unstable_contact")
             if release_after:

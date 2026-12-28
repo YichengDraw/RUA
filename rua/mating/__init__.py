@@ -7,6 +7,7 @@ from .spiral_search import (
     chamfer_tilt_rotation,
     estimate_socket_entry_from_cloud,
     orthonormal_basis,
+    refine_socket_entry_from_face_cameras,
     refine_socket_entry_from_hand_camera,
 )
 
@@ -18,5 +19,6 @@ __all__ = [
     "chamfer_tilt_rotation",
     "estimate_socket_entry_from_cloud",
     "orthonormal_basis",
+    "refine_socket_entry_from_face_cameras",
     "refine_socket_entry_from_hand_camera",
 ]

@@ -1204,3 +1204,41 @@ def test_neutral_search_rejects_low_wrist_and_self_contact_deterministically():
     np.testing.assert_array_equal(q, hal._neutral_posture())
     assert 0.3 <= abs(q[0]) <= 1.
     assert 0.12 <= q[1] <= 1.
+
+
+def test_elastic_finger_torque_cap_preserves_damping_and_reduced_feedforward():
+    from rua.sim.mujoco_hal import MuJoCoHAL
+
+    hal = MuJoCoHAL.__new__(MuJoCoHAL)
+    hal._model = SimpleNamespace(opt=SimpleNamespace(timestep=0.002))
+    hal._data = SimpleNamespace(
+        qpos=np.array([0.10, 0.10]),
+        qvel=np.array([2.0, 2.0]),
+        qfrc_bias=np.array([0.05, 0.05]),
+        qfrc_passive=np.array([-0.30, -0.30]),
+        ctrl=np.zeros(2),
+    )
+    hal._servo = np.empty(0, dtype=int)
+    hal._motor_cables = np.empty(0, dtype=int)
+    hal._damped = np.empty(0, dtype=int)
+    hal._finger_servo = np.array([0, 1])
+    hal._finger_q = np.array([0, 1])
+    hal._finger_v = np.array([0, 1])
+    hal._finger_kp = np.array([5.0, 20.0])
+    hal._finger_reduced = np.array([True, False])
+    hal._finger_tau_limit = np.array([0.9, np.inf])
+    hal._finger_damping = np.array([0.2, 0.2])
+    hal._bias = np.array([[0.0, -20.0, 0.0], [0.0, -20.0, 0.0]])
+    hal._gear = np.array([1.0, 1.0])
+    hal._gain = np.array([20.0, 20.0])
+    hal._lo = np.array([-10.0, -10.0])
+    hal._hi = np.array([10.0, 10.0])
+
+    # Target = 0.80 rad -> raw P = 3.5 N*m on joint 0 (capped to 0.9), 14.0 on joint 1 (uncapped).
+    # Damping (-0.4 N*m) is applied AFTER clipping P; feedforward (+0.35 N*m) only on reduced joint 0.
+    hal._drive_controls(np.array([0.80, 0.80]))
+    tau0 = 0.9 - 0.2 * 2.0 + 0.35
+    tau1 = 14.0 - 0.2 * 2.0
+    expected_u0 = (tau0 - (-20.0) * 0.10) / 20.0
+    expected_u1 = (tau1 - (-20.0) * 0.10) / 20.0
+    np.testing.assert_allclose(hal._data.ctrl, [expected_u0, expected_u1], atol=1e-12)

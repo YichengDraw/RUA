@@ -518,3 +518,79 @@ def estimate_socket_entry_from_cloud(
                 center = center.copy()
                 center[z_axis] = 0.5 * (f_min + f_max)
     return origin + frame @ center, n
+
+
+def refine_socket_entry_from_face_cameras(
+    cameras: tuple[CameraFrame, ...] | list[CameraFrame],
+    entry_point: np.ndarray,
+    insert_axis: np.ndarray,
+    *,
+    paired_slots: bool | None = None,
+) -> np.ndarray | None:
+    """Refine a side-facing socket entry using an unoccluded world-frame RGB-D view.
+
+    Projects rays from any fixed camera facing the fitted socket plane
+    ``(entry_point, insert_axis)`` onto that plane and locates the cavity
+    opening before the robot arm or held shaft occludes the front face.
+    """
+    u, v, n = orthonormal_basis(insert_axis)
+    if abs(n[2]) >= 0.35:
+        return None
+    entry = np.asarray(entry_point, dtype=float)
+    elevated = entry[2] > 0.050
+    if elevated:
+        u = normalize(np.cross([0.0, 0.0, 1.0], n))
+        v = np.cross(n, u)
+    plane = np.column_stack((u, v))
+    best_score = 0.0
+    best_entry = None
+    for frame in cameras:
+        if frame.frame == "wrist":
+            continue
+        depth, K = frame.depth_m, frame.intrinsics
+        if depth is None or K is None or frame.extrinsics is None:
+            continue
+        cam = Transform.from_matrix(frame.extrinsics)
+        view_align = float(cam.R[:, 2] @ n)
+        cam_dist = float((entry - cam.p) @ n)
+        if view_align <= 0.35 or cam_dist <= 0.08:
+            continue
+        y, x = np.indices(depth.shape, dtype=float)
+        try:
+            rays = np.stack((x, y, np.ones_like(x)), axis=-1) @ (cam.R @ np.linalg.inv(K)).T
+        except np.linalg.LinAlgError:
+            continue
+        incidence = rays @ n
+        z = np.divide(cam_dist, incidence, out=np.zeros_like(incidence), where=incidence > 0.1)
+        mouth = cam.p - entry + z[..., None] * rays
+        uv = mouth @ plane
+        valid = depth > 0
+        if elevated:
+            in_win = (
+                (abs(uv[..., 0]) <= 0.115)
+                & (entry[2] + mouth[..., 2] >= 0.020)
+                & (mouth[..., 2] <= 0.100)
+            )
+        else:
+            in_win = np.all(abs(uv) <= 0.115, axis=-1)
+        roi = (z > 0) & in_win & (valid | (depth == 0))
+        residual = depth - z
+        rim = roi & valid & (abs(residual) <= 0.010)
+        if np.count_nonzero(rim) < 24:
+            continue
+        opening = (depth == 0) | (residual > 0.015)
+        if frame.rgb is not None:
+            light = frame.rgb.mean(axis=-1)
+            opening |= rim & (light < 0.62 * np.median(light[rim]))
+        offset = _opening_offset(
+            rim, roi & opening, uv, paired_slots, horizontal_face_only=False,
+        )
+        if offset is None:
+            continue
+        limit = np.array([0.110, 0.075 / max(abs(v[2]), 0.5)]) if elevated else 0.110
+        cand = entry + plane @ np.clip(offset, -limit, limit)
+        score = view_align * float(np.count_nonzero(rim))
+        if score > best_score:
+            best_score = score
+            best_entry = cand
+    return best_entry

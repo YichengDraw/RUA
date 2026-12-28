@@ -1877,10 +1877,10 @@ class UniversalGraspPlaceEngine:
         if tool:
             center[:2] += shaft * (handle - (center[:2] - obj.centroid[:2]) @ shaft)
         elif horizontal:
-            # Leave the entering end exposed beyond the fingers. A short
-            # plug is gripped on the body, behind its narrower pins.
+            # Leave the entering end exposed beyond the fingers while staying
+            # close enough to the shaft COM to prevent cantilever droop on lift.
             length = hi[0] - lo[0]
-            center -= x * length * (0.20 if length > 2 * (hi[1] - lo[1]) else 0.13)
+            center -= x * length * (0.08 if length > 2 * (hi[1] - lo[1]) else 0.13)
         center[2] = height
         if not tool:
             local = points[np.abs((points - center) @ x) <= 0.025]
@@ -2137,12 +2137,25 @@ class UniversalGraspPlaceEngine:
                 center, n_axis = estimate_socket_entry_from_cloud(
                     socket.points, insert_axis_hint=np.asarray(insert_axis, dtype=float),
                 )
+                if abs(n_axis[2]) < 0.35 and obs.cameras:
+                    from rua.mating.spiral_search import refine_socket_entry_from_face_cameras
+
+                    refined = refine_socket_entry_from_face_cameras(
+                        obs.cameras, center, n_axis, paired_slots=False,
+                    )
+                    if refined is not None:
+                        center = refined
             else:
                 center, n_axis = np.asarray(socket_entry[0]), normalize(socket_entry[1])
             if not already_grasped:
                 side = abs(n_axis[2]) < 0.5
+                eff_squeeze = (
+                    max(squeeze_m, self.morphology.hand.max_aperture_m)
+                    if (side and target_depth_m > 0.05)
+                    else squeeze_m
+                )
                 tcp = self._pinch_and_lift(
-                    obs, scene, peg, tool=False, squeeze_m=squeeze_m,
+                    obs, scene, peg, tool=False, squeeze_m=eff_squeeze,
                     clearance_z=center[2] if side else socket.bbox_max[2] + 0.045,
                     max_steps=max_steps, insert_axis=normalize(np.asarray(insert_axis)),
                 )

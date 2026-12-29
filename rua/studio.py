@@ -159,7 +159,7 @@ def _outcome(row):
     # have different meanings. Never infer a physical pass from a compiled plan.
     if row.get("audit_status") in ("error", "unavailable", "invalid_clock"):
         return (False if row.get("audit_status") == "error" else None), row["audit_status"]
-    for key in ("native_success", "success", "passed", "pass", "seated", "recovered"):
+    for key in ("qualified_success", "native_success", "success", "passed", "pass", "seated", "recovered", "physical_success"):
         value = row.get(key)
         if isinstance(value, bool) or type(value) is int and value in (0, 1):
             return bool(value), str(row.get("criterion") or key)
@@ -175,7 +175,9 @@ def _labels(row):
     if row.get("scenario"):  # The optional G4 baseline alone also records the fixture.
         parts = [scene]
     group = " · ".join(str(p) for p in parts if p) or "All episodes"
-    method = _first(row, "method", "provider", "policy", "variant", "model")
+    method = _first(row, "paradigm", "method", "provider", "policy", "variant", "model")
+    if row.get("paradigm") and row.get("model") and str(row["model"]) not in str(method):
+        method = f"{row['paradigm']} · {row['model']}"
     enabled = _first(row, "recovery_enabled", "enable_screw_id", "enable_spiral_search",
                      "closed_loop", "rua_enabled", "enabled")
     if "calibrated" in row:
@@ -189,7 +191,9 @@ def _labels(row):
     name = method.lower().replace("_", " ").replace("-", " ")
     if "oracle" in name or "tier c" in name:
         role = "reference"
-    elif enabled is False or re.search(r"\b(off|blind|baseline|open loop|direct|single shot|unassisted)\b", name):
+    elif enabled is False or re.search(
+        r"\b(off|blind|baseline|open loop|direct|single shot|unassisted|static s0|scratch llm)\b", name
+    ):
         role = "baseline"
     elif enabled is True or "rua" in name or "provider" in row or name == "on":
         role = "on"
@@ -326,13 +330,17 @@ def load_receipt(path: Path) -> dict:
     if not isinstance(record, dict):
         raise ValueError(f"{path.name}: expected a RUA JSON object")
     digest = record.pop("sha256", None)
+    is_v20 = False
+    if digest is None and isinstance(record.get("receipt_sha256"), str):
+        digest = record.pop("receipt_sha256")
+        is_v20 = True
     payload = record.get("payload", record)
     if not isinstance(payload, dict):
         raise ValueError(f"{path.name}: expected an object payload")
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, allow_nan=False,
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=is_v20, allow_nan=False,
                            separators=(",", ":")).encode("utf-8")
     computed = hashlib.sha256(canonical).hexdigest()
-    kind = str(payload.get("format") or "benchmark")
+    kind = str(payload.get("format") or ("v2.0 benchmark" if is_v20 else "benchmark"))
     if isinstance(payload.get("result"), dict):
         rows = [payload["result"]]
         default_title = "RUA Session"
@@ -340,9 +348,20 @@ def load_receipt(path: Path) -> dict:
         rows = _first(payload, "episodes", "rows", "results", "trials")
         if rows is None and any(k in payload for k in ("success", "native_success", "passed", "requests")):
             rows = [payload]
-        default_title = path.stem
+        if is_v20 and payload.get("benchmark"):
+            bname = str(payload["benchmark"])
+            paradigm = payload.get("paradigm") or ""
+            model_name = payload.get("model") or payload.get("provider") or ""
+            default_title = " · ".join(str(x) for x in (bname, paradigm, model_name) if x)
+        else:
+            default_title = path.stem
     if not isinstance(rows, list):
         raise ValueError(f"{path.name}: no RUA episodes or session result")
+    if is_v20 and payload.get("model"):
+        rows = [
+            ({**r, "model": payload["model"]} if isinstance(r, dict) and "model" not in r else r)
+            for r in rows
+        ]
     episodes, groups, metrics = _normalize(rows)
     return {
         "name": path.name, "title": str(payload.get("title") or default_title),
@@ -507,11 +526,11 @@ tr small{display:block;font-size:11px;margin-top:2px}
 
 _BODY = """
 <header><div class="wrap between">
- <div class="brand" aria-label="RUA v1.0 Studio"><span class="logo">
+ <div class="brand" aria-label="RUA v2.0 Studio"><span class="logo">
   <svg width="30" height="30" viewBox="0 0 32 32" fill="none" aria-hidden="true">
    <path d="M4 10 16 3l12 7v12l-12 7-12-7zM4 10l12 7 12-7M16 17v12" stroke="currentColor" stroke-width="2"/>
    <path d="m10 7 12 7v6l-5 3" stroke="currentColor" stroke-width="2"/>
-  </svg>RUA</span> Studio <span class="tag">v1.0</span></div>
+  </svg>RUA</span> Studio <span class="tag">v2.0</span></div>
  <label class="over receipt-label" for="receipt">Receipt</label>
  <select id="receipt" aria-label="Select receipt"></select>
  <span id="seal" class="pill" role="status"></span>
@@ -636,6 +655,8 @@ function waterfall(parent,timings) {
   }
 }
 const auditFields = [
+ ["500 Hz Harness & Skills", "physical_success qualified_success model_activated tier_used delta_loc reuse_rate llm_calls tokens_in tokens_out step_us_p50 step_us_p95 step_us_p99 step_us_max deadline_miss_rate patch_overrun_count fault_detection_ms ticks_executed"],
+ ["Cross-Species Telemetry", "hand_type fault_mode survived_cradle thumb_faulted max_achieved_rot_deg final_yaw_err_deg final_palm_dist_m free_flight_ms horizontal_dist_m catch_hold_ms max_tilt_deg rmse_m survived_s box_err_m box_moved_m valve_angle_deg hold_s gates_passed drop_err_m collision_count min_alt_m"],
  ["Physical checks", "lifted placed released stable_post_release on_support upright seated seated_at_28mm collision_free task_success transfer_complete left_held right_held dropped target_clear slab_stable slab_on_table composition_ok controller_completed completed verified live_physics"],
  ["Position & contact", "peak_rise_m lift_m peak_z_m xy_error_m final_error_m height_error_m pos_tol_m insertion_depth_m target_depth_m radial_err_xy_m radial_err_m radial_error_m radial_offset_m clearance_mm upright_deg tilt_deg relative_tilt_deg episode_max_contact_force_n peak_force_n episode_max_penetration_mm max_penetration_mm min_clearance_m min_inter_arm_clearance_m inter_arm_clearance_m interarm_min_distance_m interarm_contact_substeps shared_grip_substeps socket_drift_mm socket_max_tilt_deg drift_reduction_mm linear_m_s angular_rad_s settling_s substeps_500hz missing_control_ticks"],
  ["Calibration", "calibrated calibration_ticks wiring_exact wiring_residual wiring_tcp_error_m probes calibration_residual_m camera_translation_error_m camera_rotation_error_deg camera_residual_m camera_translation_mm camera_rotation_deg"],

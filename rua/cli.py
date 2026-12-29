@@ -127,6 +127,48 @@ def _inspect_main(argv: list[str]) -> int:
     return 0
 
 
+def _skills_main(argv: list[str]) -> int:
+    """List built-in RUA v2.0 S0 atomic skills, PatchSlots, and byte footprints."""
+    from .skills import default_skill_registry
+
+    p = argparse.ArgumentParser(
+        prog="rua skills",
+        description="Inspect built-in RUA v2.0 S0 atomic skills, PatchSlots, and 500 Hz budgets.",
+    )
+    p.add_argument("--query", default="", help="Optional capability/tag search query")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON schema")
+    args = p.parse_args(argv)
+    reg = default_skill_registry()
+    cards = reg.search(args.query, limit=32) if args.query else reg.list_cards()
+    if args.as_json:
+        print(json.dumps([c.to_compact_dict() for c in cards], indent=2, ensure_ascii=False))
+        return 0
+    for c in cards:
+        slot = f"patch={c.patch.name}({c.patch.output_dim}D)" if c.patch else "patch=none"
+        print(
+            f"{c.name:<28s} rev={c.revision} {c.core_bytes:>4d} B  budget={c.budget_us:>3d} us  "
+            f"{slot:<28s} tags={','.join(c.tags)}"
+        )
+    return 0
+
+
+def _flywheel_main(argv: list[str]) -> int:
+    """Export sealed RUA JSON receipts to SFT/DPO/RL JSONL training trajectories."""
+    from .harness.flywheel import export_flywheel_jsonl
+
+    p = argparse.ArgumentParser(
+        prog="rua flywheel",
+        description="Export verified RUA receipts into masked-prompt SFT/RL and paired DPO JSONL trajectories.",
+    )
+    p.add_argument("paths", nargs="+", type=Path, help="Receipt JSON files or directories")
+    p.add_argument("--out", required=True, type=Path, help="Destination JSONL path")
+    p.add_argument("--allow-unverified", action="store_true", help="Include receipts without valid SHA-256")
+    args = p.parse_args(argv)
+    stats = export_flywheel_jsonl(args.paths, args.out, verified_only=not args.allow_unverified)
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def main(argv=None):
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "studio":
@@ -135,6 +177,10 @@ def main(argv=None):
         return studio_main(raw_argv[1:])
     if raw_argv and raw_argv[0] == "inspect":
         return _inspect_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "skills":
+        return _skills_main(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "flywheel":
+        return _flywheel_main(raw_argv[1:])
 
     p = argparse.ArgumentParser(prog="rua", description=__doc__)
     p.add_argument(

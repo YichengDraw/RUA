@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rua-pick-place"
-version = "1.3.0"
-description = "Drop-in universal single- and dual-arm manipulation engine: zero-calibration grasp/place, online screw-axis articulation, compliant tight-clearance mating, non-prehensile pushing/uprighting/tool use, coordinated bimanual manipulation, closed-loop agentic replanning, open-vocab VFM grounding, 500 Hz recovery, and offline Studio receipt inspection"
+version = "2.0.0"
+description = "Universal cross-species physical interaction engine: Code-as-S0-Atomic-Skills (dexterous hands, dual-arm dynamic acrobatics, blind-body fault survival, SE(3) aerial flight, 12-DoF quadruped leg-fault survival), AST-sandboxed Two-Tier Physical Harness, zero-forgetting Forge, RAP HAL, embodied data flywheel, and offline Studio inspection"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"

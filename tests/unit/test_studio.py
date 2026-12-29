@@ -108,6 +108,55 @@ def test_sdk_envelope_and_verdict_are_independent(tmp_path):
     assert studio.load_receipt(other)["verified"] is False
 
 
+def test_v20_receipt_seal_and_metrics(tmp_path):
+    payload = {
+        "benchmark": "G15_aerial_quadrotor",
+        "paradigm": "rua_v2",
+        "provider": "openai-compatible",
+        "model": "gpt-6.3-astra",
+        "summary": {"trials": 2, "qualified_sr": 1.0},
+        "trials": [
+            {
+                "condition": "storm_gates__storm",
+                "seed": 700,
+                "paradigm": "rua_v2",
+                "physical_success": True,
+                "qualified_success": True,
+                "model_activated": True,
+                "step_us_p95": 310.5,
+                "gates_passed": 3,
+                "fault_detection_ms": 140.0,
+                "delta_loc": 2,
+            },
+            {
+                "condition": "storm_gates__storm",
+                "seed": 701,
+                "paradigm": "static_s0",
+                "physical_success": False,
+                "qualified_success": False,
+                "model_activated": False,
+                "step_us_p95": 180.0,
+                "gates_passed": 0,
+            },
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    record = {**payload, "receipt_sha256": hashlib.sha256(raw).hexdigest()}
+    path = tmp_path / "g15_v20.json"
+    path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    loaded = studio.load_receipt(path)
+    assert loaded["verified"] is True
+    assert loaded["metrics"] == dict(total=2, passed=1, failed=1, unscored=0, pass_rate=0.5)
+    assert [g["role"] for g in loaded["groups"]] == ["on", "baseline"]
+    assert "G15_aerial_quadrotor" in loaded["title"]
+    page = studio.render_studio_html([path])
+    assert _Document(page).data()["receipts"][0]["verified"] is True
+    tampered = dict(record, trials=[dict(payload["trials"][0], gates_passed=2)])
+    bad = tmp_path / "g15_tampered.json"
+    bad.write_text(json.dumps(tampered), encoding="utf-8")
+    assert studio.load_receipt(bad)["verified"] is False
+
+
 def test_all_gauntlets_and_showcase(tmp_path):
     mating = dict(socket_center_m=[0.38, 0.1, 0.05], peg_bottom_xyz_m=[0.381, 0.1, 0.01],
                   final_xyz_m=[0.381, 0.1, 0.056], insertion_depth_m=0.04, radial_err_xy_m=0.001,

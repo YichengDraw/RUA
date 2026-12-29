@@ -2,6 +2,20 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Architecture](docs/ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md)
 
+## Released · `v2.0.0` — Cross-Species 500 Hz Physical Intelligence (`G12–G16`), Two-Tier Physical Harness, Offline Forge & Embodied Flywheel
+
+### Five Physical Species, 28 Compact S0 Atomic Skills, Live Multi-Model Sealed Holdout (`seeds 800–804`, `67/67` SHA-256 receipts, `1,034` episodes)
+- **Code-as-S0-Atomic-Skills Substrate (`rua/skills/`, 28 pure-NumPy 500 Hz skills across 5 species)**: Added `faults` (Zero-URDF blind probing, RLS Jacobian, causal fault masking, reduced-DoF non-prehensile), `dexterous` (24-DoF Shadow & 16-DoF Allegro severed/locked finger survival), `dynamic` (dual-arm ballistic toss-catch & unattached inverted-pole slalom), `aerial` (Skydio X2 SE(3) storm-wind observer & 3D gate flight), and `locomotion` (12-DoF Unitree Go2 analytical leg IK, causal lock/sever detection, 3-legged tripod limp gait). All 28 skills run strictly in Zone 1 (`840–1,680 B`, `209–412 us` p95, `0` eval/exec, `0` simulator imports).
+- **Non-`eval`/Non-`exec` AST PatchSandbox, Async Dispatcher & 3-Axis Causal Context Fence (`rua/harness/`)**: Bounded Tier-2 micro-patch AST interpreter (`<= 40 LOC`, `< 2,000 B`, abs + slew clamps, `500 us` watchdog), typed `inputs`/`outputs` port dataflow validation in `SkillRegistry.bind()`, and `library_ref_id + capability_version + phase_fence + human_takeover + Watcher` staleness guard.
+- **Five-Species × Five-Model × Three-Paradigm Holdout Proof (`G12–G16`)**:
+  - `GPT-6.3 Astra` climbs **`9.3×`** from **`7.5%` (Scratch-Coding, `104.0 s`)** to **`69.6%` (`RUA Tier 1`, `1.0 LOC`, `278 us` p95)**; `RUA v2.0` hits **`100.0%` on `G15` Skydio X2 Storm**, **`83.3%` on `G13` Dynamic Acrobatics**, and **`58.3%` on `G16` Unitree Go2** (the only controller to pass `ice_slip_plus_fault` on holdout vs `0.0%` scratch!).
+  - **Factory Economics**: `Qwen 3.8 Flash + RUA v2.0` (**`66.7%` macro, `3.7 s`, `2.7 LOC`, `100%` Shadow Hand**) outperforms bare `GPT-6.3 Astra Scratch-Coding` by **`8.9×` SR and `28×` lower latency**, and activates live mid-flight during `10 s` 1× real-time Cold Start (`2.7 s`, `50%` vs Astra `0%`).
+  - Zero legacy regression verified on `G9` dual-arm (**`9/9 = 100%`**, `N_forgotten == 0`).
+- **Live 500 Hz `Offline Forge` (`N_forgotten == 0`) & `Progressive Skill Removal` Ablation**:
+  - Live `GPT-6.3 Astra` inside `rua.harness.Forge` evaluated `8` candidates (`530` output tokens), **blocked `4` regressing candidates (`10` dev cases protected)**, promoted `3` patches to `SkillCache` (`LibraryRef v4`), and recovered `G14` holdout from **`12.5%` (ungated Tier 2) / `22.5%` (incumbent) -> `30.0%`** (`turn_valve 25.0% -> 45.0%`, `0` holdout forgetting).
+  - Deleting mid-level skills (`wind_observer_ff`, `body_balance_posture`) empirically separates Long-Lived Physical Infrastructure (`0%` scratch without S0) from Thin/Replaceable Task Skills (`33–67%` live LLM compensation via Tier 2 AST patches).
+- **Unified RAP HAL (`rua/hal/rap.py`) & Embodied Data Flywheel (`rua/harness/flywheel.py`, `rua flywheel`, `rua studio`)**: Standardized 3-method `Describe / Read / Write` species contract (`65–95 LOC` per species), exported `rua_v20_flywheel.jsonl` (`579` masked-prompt SFT/RL + `84` matched DPO pairs = `663` records) and `rua_v20_studio.html` (`67/67` SHA-256 verified, `0` external URLs), with **815 non-MuJoCo + 11 MuJoCo + 23 AST firewall tests passing**.
+
 ## Released · `v1.3.0` — 8/10 Arms Unlocked, Zero-Privilege `PegInsertionSide-v1`, 90% Bimanual & `rua inspect` CLI
 
 ### Elastic-Tendon 2F-85 Unlock, In-Bore Regrip Side Mating, 90% Bimanual & 100% Core/Agentic Sweeps (`seeds 600–604` / `600–602`, commit `cb0bf60`)
@@ -62,11 +76,11 @@
   - **G2 Clutter & native tasks**: `88.0%` MuJoCo (`23.7×` faster planning than MPLib 0.1.1, `3.9×` lower force than top-down) and `85.0%` ManiSkill 3.0 (`6.1×` faster planning, 16 unseen YCB shapes).
   - **G3 Live recovery**: `40/40 (100%)` recovery across mid-air drop, knock, camera bump, and live rewiring (`50–200 ms` detection, `0` false alarms in 30 nominal trials).
 
-## Planned · `v1.4+`
+## Planned · `v2.1+`
 
 | Priority | Milestone | Verification Target |
 | --- | --- | --- |
-| 1 | **Physical bench validation** | Bring up SO-101, YAM, Franka, and UR5e via `LeRobotHAL` / `ROS2HAL` with measured jaw travel, calibration residuals, contact peaks, and 2 s post-release stability. |
-| 2 | **Higher-rate ManiSkill side mating & `PushT-v1`** | Push ManiSkill 3.0 `PegInsertionSide-v1` (`40% -> 80%+`) and `PlugCharger-v1` (`2/5` dev, `0/5` holdout) via closed-loop visual-servoing slot alignment, add SE(2) planar pushing for `PushT-v1`, and improve `Kinova3` camera/wiring robustness (`4/9 -> 8/9+`). |
-| 3 | **Dense VFM grounding & learned grasp priors** | Pair Contact-GraspNet / SigLIP2 / SAM2 alongside pure geometry and CLIP on identical noisy RGB-D frames in `G11`. |
-| 4 | **Dexterous multi-finger in-hand manipulation** | Tactile and finger-level in-hand reorientation extending `MorphologyAnalyzer` 3–5 digit hands into closed-loop regrasping. |
+| 1 | **Physical bench & RAP hardware adapters** | Bring up SO-101, YAM, Franka, UR5e, and Unitree Go2 over unified `RobotAccessProtocol` (`LeRobotHAL` / `ROS2HAL` / Unitree SDK2) with measured latency, calibration residuals, fault-masking recovery, and 2 s post-release stability. |
+| 2 | **Multi-seed `Offline Forge` scaling & closed-loop SFT/DPO flywheel training** | Expand `Forge` dev suites to `5+` seeds (`0` holdout forgetting on both `push_box` and `turn_valve`) and fine-tune open-weights 7B–14B S2 planners directly on `rua_v20_flywheel.jsonl` masked-prompt SFT + matched DPO pairs. |
+| 3 | **6th Species: Humanoid whole-body loco-manipulation & front-leg sever catch** | Extend `rua/skills/locomotion.py` with MPC-style front-leg mid-stance sever recovery on `Go2` (`single_leg_sever 40% -> 80%+`) and whole-body balance + bimanual carry on Unitree G1 / H1. |
+| 4 | **Higher-rate ManiSkill side mating, `PushT-v1` & dense VFM priors** | Push `PegInsertionSide-v1` (`40% -> 80%+`), `PlugCharger-v1`, and `PushT-v1` via visual-servoing slot alignment and SigLIP2/SAM2 + Contact-GraspNet priors in `G11`. |

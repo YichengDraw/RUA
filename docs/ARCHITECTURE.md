@@ -6,12 +6,14 @@ A shelf transfer illustrates the two entry points. Give [`UniversalGraspPlaceEng
 
 ## Module map and two-zone firewall
 
-The `v1.2.0` package contains **74 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL`) separates device I/O from decisions. An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
+The `v2.0.0` package contains **89 Python files**, including package initializers. The hardware abstraction layer (`RobotHAL` + `RobotAccessProtocol` in `rua/hal/rap.py`) separates device I/O from decisions, while the `v2.0.0` **Code-as-S0-Atomic-Skills + Two-Tier Physical Harness** (`rua/skills/` and `rua/harness/`) lives strictly inside **Zone 1** (pure Python stdlib + NumPy, zero `eval`/`exec`, zero simulator imports). An abstract syntax tree (AST) represents source code as nodes such as imports, calls and literals. [The hygiene tests](../tests/unit/test_hygiene.py) inspect these nodes and source text across `rua/`.
 
 | Zone | Files | Responsibility |
 | --- | ---: | --- |
-| 1 · [Package root](../rua/__init__.py) | 20 | Public API, shared types, `UniversalManipulationEngine` entry point, `Session`, `AgenticSession` (`agentic.py`), offline HTML5 `studio.py`, program, pipeline, events, registry, CLI and receipts |
-| 1 · [hal](../rua/hal/__init__.py), [providers](../rua/providers/__init__.py) | 3 + 5 | Sensor contract, offline device, planner protocol, mock, HTTP and CLI transports |
+| 1 · [Package root](../rua/__init__.py) | 20 | Public API, shared types, `UniversalManipulationEngine` entry point, `Session`, `AgenticSession` (`agentic.py`), offline HTML5 `studio.py` (`v2.0`), program, pipeline, events, registry, CLI (`rua inspect`, `rua skills`, `rua flywheel`, `rua studio`) and receipts |
+| 1 · [skills](../rua/skills/__init__.py) | 9 | `v2.0.0` 500 Hz `S0` atomic skill substrate: typed `SkillCard` + `PatchSlot` (`inputs`/`outputs` ports), 5-combinator `SkillRegistry`/`BoundGraph` (`pipe`, `seq`, `par`, `select`, `recover`) with static dataflow checking, content-addressed `SkillCache` (`LibraryRef`, rollback, `N_forgotten == 0`), and **28 compact (`840–1,680 B`) skills** across **5 physical species** (`faults`, `dexterous`, `dynamic`, `aerial`, `locomotion`) |
+| 1 · [harness](../rua/harness/__init__.py) | 5 | `v2.0.0` Two-Tier Physical Harness: AST-whitelisted non-`eval`/non-`exec` pure-NumPy IR compiler (`PatchSandbox`, `<= 40 LOC`, `< 2,000 B`, `< 500 us/step`, abs + slew clamps), async `Dispatcher` (Tier 1 JSON/DSL composition + Tier 2 micro-patch, `phase_fence` + `human_takeover` causal fence + `Watcher` hook), offline `Forge` (`N_forgotten == 0`), and `TrajectoryFlywheel` (`flywheel.py`, masked-prompt SFT/DPO/RL JSONL exporter) |
+| 1 · [hal](../rua/hal/__init__.py), [providers](../rua/providers/__init__.py) | 4 + 5 | Sensor contract, unified cross-species `Describe / Read / Write` RAP protocol (`rap.py`), offline device, planner protocol, mock, HTTP and CLI transports |
 | 1 · [primitives](../rua/primitives/__init__.py) except `manipulation.py` | 3 | Policy contracts, registry and basic joint, hold and jaw actions |
 | 2 · [morphology](../rua/morphology/__init__.py), [calibration](../rua/calibration/__init__.py) | 4 + 3 | Robot topology, kinematics, actuator identification and camera fitting |
 | 2 · [perception](../rua/perception/__init__.py), [grasp](../rua/grasp/__init__.py) | 4 + 3 | Scene reconstruction, optional VFM open-vocab grounding (`vfm.py`), grasp and placement candidates |
@@ -84,7 +86,40 @@ The planner first tests a direct joint path. When blocked, RRT-Connect grows two
 
 The G3 runner fixes the pinch and wrist orientation, adds a sensor-based target reacquisition step after a knock and controls the single retry. Those results apply to that configuration.
 
-## Universal manipulation modes (`v1.2.0`)
+## Code-as-S0-Atomic-Skills & Two-Tier Physical Harness (`v2.0.0`)
+
+`RUA v2.0.0` extends the two-clock architecture beyond tabletop arms into **500 Hz cross-species physical intelligence** across **5 distinct physical species** (`dexterous multi-finger hands`, `dynamic acrobatic & ballistic dual-arm systems`, `zero-URDF blind-body manipulators`, `aerial SE(3) quadrotors`, and `12-DoF torque-controlled quadrupeds`):
+
+```mermaid
+flowchart TB
+    subgraph FAST["500 Hz Real-Time Control Loop (Deterministic Pure NumPy · Zone 1)"]
+        OBS["RAP Describe/Read/Write Sensor Obs<br/>(Encoders, IMU, Pose · Zero Privilege)"] --> BG["BoundGraph of S0 Atomic Skills<br/>(pipe · seq · par · select · recover)"]
+        BG --> PS["Optional Tier-2 PatchSlot<br/>(AST-IR Compiled · <=40 LOC · Clamped & Slew-Limited)"]
+        PS --> ACT["500 Hz Actuator Command"]
+    end
+    subgraph SLOW["Asynchronous Off-HAL Physical Harness (Non-Blocking · Atomic Tick Swap)"]
+        D["Dispatcher"] -->|"Tier 1: 1-Line JSON/DSL Skill Composition"| R["SkillRegistry (28 Compact S0 Skills · 5 Species)"]
+        D -->|"Tier 2: Bounded Micro-Patch (1-Retry Feedback)"| SB["PatchSandbox (Pure AST Interpreter · Zero eval/exec)"]
+        SB -->|"Verified Delta -> Atomic Swap"| PS
+        R -->|"Verified Graph -> Atomic Swap"| BG
+        F["Offline Forge & SkillCache"] -->|"LibraryRef Pin · Regression Gate (N_forgotten == 0)"| R
+    end
+    OBS -.->|"Causal Residual / Fault Events"| D
+```
+
+1. **Compact 500 Hz S0 Atomic Skill Substrate ([`rua/skills/`](../rua/skills/__init__.py))** — 28 pure-NumPy skills (`840–1,680 B` each) organized into five cross-species families:
+   - **`faults`** (`probe_kinematics_blind`, `update_local_jacobian`, `detect_fault_and_mask`, `reduced_dof_solve`, `fist_push_to_goal`, `fist_turn_valve`): Zero-URDF blind self-calibration, forgetting-factor RLS Jacobian tracking, causal encoder-residual fault masking, and reduced-DoF non-prehensile control.
+   - **`dexterous`** (`detect_finger_fault`, `hand_cradle_guard`, `tri_finger_gait`, `dual_finger_pinch_spin`, `wrist_assist_roll`): Causal 2-finger lock/sever detection (`40 ms`) and graceful survival gaits for 24-DoF Shadow Hand and 16-DoF Allegro Hand.
+   - **`dynamic`** (`ballistic_launch_profile`, `parabolic_impact_predict`, `soft_catch_impedance`, `upright_pole_lqr`, `dynamic_slalom_reference`, `tray_accel_servo`): Dual-arm ballistic toss-and-catch (`>= 150 ms` free flight) and unattached inverted-pole high-speed S-curve balancing.
+   - **`aerial`** (`estimate_body_motion`, `wind_observer_ff`, `gate_spline_track`, `se3_attitude_wind_hold`, `precision_hover_drop`, `rotor_allocate`): Bandwidth-separated SE(3) geometric attitude control, 3D storm wind observer (`3.4–4.1 m/s²`), and quadrotor motor mixing.
+   - **`locomotion`** (`estimate_base_attitude`, `detect_leg_fault`, `trot_gait_phase`, `body_balance_posture`, `quadruped_leg_ik`): Closed-form 3-DoF analytical leg IK, causal lock/sever leg fault detection (`36–44 ms`), automatic diagonal-trot to 3-legged tripod limp switching, and roll/pitch posture stabilization for 12-DoF torque-controlled quadrupeds (`Unitree Go2`).
+2. **Unified Cross-Species RAP Protocol ([`rua/hal/rap.py`](../rua/hal/rap.py))** — Every physical embodiment exposes the exact same 3-method **`Describe / Read / Write`** contract (`SpeciesDescriptor`, typed `ActionBound` limits, deterministic `to_capabilities()`), keeping per-species adapter overhead thin (`65–95 LOC`) while sharing 100% of `Dispatcher`, `PatchSandbox`, `SkillCache`, `Forge`, `Studio`, and `Flywheel`.
+2. **Non-`eval`/Non-`exec` AST Patch Sandbox ([`rua/harness/sandbox.py`](../rua/harness/sandbox.py))** — Parses candidate Tier-2 micro-patches (`<= 40 LOC`, `< 2,000 B`) with `ast.parse`, rejects imports/loops/dunders/disallowed calls, and evaluates the AST directly over NumPy arrays inside a bounded operation budget with hard output bounds, slew-rate clamps, and per-tick `500 us` overrun watchdogs (automatically disarming any overrunning patch).
+3. **Asynchronous Two-Tier `Dispatcher`, Causal Fence & `Forge` ([`rua/harness/dispatcher.py`](../rua/harness/dispatcher.py), [`rua/harness/forge.py`](../rua/harness/forge.py))** — Tier 1 composes verified `S0` skill graphs in a single JSON/DSL expression with static dataflow & actuator-port verification; Tier 2 injects bounded residual micro-patches into typed `PatchSlot`s with 1-retry compiler feedback. Physics never pauses while an LLM replies: proposals swap atomically at the next 500 Hz tick boundary, guarded by a **three-axis Causal Context Fence** (`library_ref_id`, `capability_version`, and `phase_fence` + `human_takeover` + `Watcher` transition hook) so stale or operator-overridden proposals are discarded cleanly. Every episode honestly records `model_activated`, `delta_loc`, `request_to_ready_s`, `step_us_p95`, and `deadline_miss_rate`. Content-addressed `SkillCache` and `Forge` enforce **`N_forgotten == 0`** across regression suites—acting as the **FDE Field Scene-Eval Interface** where every factory edge case becomes an immutable physical audit predicate rather than a brittle prompt hack.
+4. **Harness Shelf-Life Stratification & Progressive Skill Removal** — RUA explicitly separates **Long-Lived Physical Infrastructure** (hardware contracts, 500 Hz `Physics & Fault Kernels` such as SE(3) attitude/wind observer, discrete LQR, RLS blind Jacobian, causal fault masking, `PatchSandbox`, and `Causal Fence`) from **Thin / Ephemeral Task Skills** (`fist_push_to_goal`, `fist_turn_valve`, task schedules) designed to thin out and be removed progressively as frontier foundation models (`GPT-6.x`, `Qwen3.8+`, `π1`-class models) grow stronger—making RUA a ship that rises with foundation model scaling rather than a temporary crutch.
+5. **Structured Embodied Data Flywheel ([`rua/harness/flywheel.py`](../rua/harness/flywheel.py), `rua flywheel`)** — Every SHA-256 verified execution receipt automatically exports into training-ready SFT/RL and paired DPO JSONL datasets with **`masked_prompt`** (stripping intermediate compiler-repair chatter so next-generation S2+S1 / RL / VLA models learn clean direct recovery), `advantage` (`+1.0` / `-1.0`), and exact `(benchmark, condition, seed)` matched `(chosen, rejected)` preference pairs.
+
+## Universal manipulation modes (`v1.2.0`–`v1.3.0`)
 
 `UniversalManipulationEngine` (backwards-compatible alias `UniversalGraspPlaceEngine`) unifies four single-arm zero-privilege manipulation modes over the same `RobotHAL`, morphology, ESDF planner, and bounded DSL runtime, while `BimanualCoordinator`, `AgenticSession`, `OpenVocabGrounder`, and `rua studio` extend RUA to dual-arm coordination, closed-loop agentic replanning, open-vocabulary grounding, and offline cryptographic receipt inspection:
 

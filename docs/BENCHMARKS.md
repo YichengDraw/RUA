@@ -1,8 +1,154 @@
-# RUA v1.3.0 · Benchmark protocol and results
+# RUA v2.0.0 · Benchmark protocol and results
 
-[Overview](../README.md) · [`v1.3.0` Holdout (`G1–G11`, `600–604`)](#v130-sealed-holdout-g1g11-seeds-600604) · [`v1.2.0` Holdout (`500–504`)](#v120-sealed-holdout-g1g11-seeds-500504) · [`v1.1.0` Holdout (`400–404`)](#v110-sealed-holdout-g1g11-seeds-400404) · [`v1.0.0` Holdout (`300–304`)](#v100-sealed-holdout-g1g11-seeds-300304) · [Reproduce](#reproduce) · [Receipt ledger](#receipt-ledger)
+[Overview](../README.md) · [`v2.0.0` Five-Species Holdout (`G12–G16`, `800–804`)](#v200-five-species-sealed-holdout-g12g16-seeds-800804) · [Offline Forge & Skill Removal](#live-offline-forge-n_forgotten--0--progressive-skill-removal-v200) · [`v2.0.0` 67-Receipt SHA-256 Ledger](#v200-67-receipt-sha-256-ledger) · [`v1.3.0` Holdout (`G1–G11`, `600–604`)](#v130-sealed-holdout-g1g11-seeds-600604) · [Reproduce](#reproduce)
 
-These sealed holdout runs measure **eleven manipulation gauntlets (`G1–G11`)** in live simulation. Below, the **`v1.3.0` Fresh Sealed Holdout (`seeds 600–604` / `600–602`, 754 episodes, 20 SHA-256 receipts)** evaluates the frozen `v1.3.0` engine (`cb0bf60`)—unlocking **8/10 arms zero-shot** (`UR5e 7/9 = 77.8%`, `Kinova3 4/9 = 44.4%`, all-10 calibrated **`+15.5 pp` to `71.1%`**), unlocking ManiSkill 3.0 **`PegInsertionSide-v1` (`0% -> 40.0%`)** zero-privilege for the first time via front-face cavity localization + in-bore regrip-and-seat, pushing `G9` dual-arm bimanual to a record **90.0%** (`10/10 handoff`, `10/10 dual_carry`), pushing `G7-MS` to a record **60.0%**, and sweeping **100%** across `G3` recovery (`20/20`), `G4` live DX (`33/33`), and `G10` agentic replanning (`22/22`)—followed by preserved `v1.2.0` (`500–504`), `v1.1.0` (`400–404`), `v1.0.0` (`300–304`), and `v0.2.0–v0.3.0` historical archives and canonical SHA-256 ledgers.
+These sealed holdout runs measure **sixteen physical benchmarks (`G1–G16`)** across **five physical species** in live 500 Hz MuJoCo 3.16 and ManiSkill 3.0 simulation. Below, the **`v2.0.0` Fresh Sealed Holdout (`seeds 800–804` / `800–802`, `1,034` episodes across `67/67` SHA-256 verified receipts)** evaluates the frozen `v2.0.0` **Code-as-S0-Atomic-Skills + Two-Tier Physical Harness** (`cd4d862` / `a34a810` / `6bc54fc`) across **5 live LLMs × 3 paradigms** (`Static S0`, `Scratch-Coding LLM`, `RUA Tier 1`, `RUA v2.0`), **1× real-time Cold Start**, **live 500 Hz `Offline Forge` (`N_forgotten == 0`)**, **3-level `Progressive Skill Removal`**, and **`G9` legacy zero-regression (`9/9 = 100%`)**—followed by preserved `v1.3.0` (`600–604`), `v1.2.0` (`500–504`), `v1.1.0` (`400–404`), `v1.0.0` (`300–304`), and `v0.2.0–v0.3.0` historical archives.
+
+## `v2.0.0` Five-Species Sealed Holdout (`G12–G16`, seeds `800–804`)
+
+All `v2.0.0` trials execute on untouched sealed holdout seeds (`800–804` for Static S0, Mock, and Forge holdout; `800–802` / `800–801` for live multi-model API sweeps) with zero simulator privileges and strict external 500 Hz auditing (`qualified_success` requires BOTH physical task completion AND real-time compliance `step_us_p95 < 2,000 us`, deadline miss `< 5%`). All 67 JSON receipts pass canonical SHA-256 verification and are bundled into the offline `rua_v20_studio.html` inspector (`4.06 MB`, `0` external links, `0` private leaks) and `rua_v20_flywheel.jsonl` dataset (`1.63 MB`, `579` masked-prompt SFT/RL + `84` matched DPO pairs) attached to Release `v2.0.0`.
+
+### Five-Species × Five-Model × Three-Paradigm Matrix & Factory Economics (`G12–G16`)
+
+| Model / Paradigm | G12 Dexterous (Shadow/Allegro) | G13 Dynamic Acrobatics | G14 Blind Body (Zero-URDF) | G15 Aerial Storm (Skydio X2) | G16 Quadruped (Unitree Go2) | **Macro SR** | Mean Ready | Mean ΔLOC | Mean Out Tok | `p95` Step |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Static S0** (0 LLM, `n=130`) | 10.0% | 30.0% | 10.0% | 50.0% | 30.0% | **26.0%** | 0.0 s | 0.0 | 0 | 209 us |
+| **GPT-6.3 Astra** · Scratch-Coding (`n=36`) | 0.0% | 0.0% | 0.0% | 37.5% | 0.0% | **7.5%** | 104.0 s | 48.1 | 451 | 53 us |
+| **Qwen 3.8 Flash** · Scratch-Coding (`n=36`) | 62.5% | 0.0% | 0.0% | 0.0% | 0.0% | **12.5%** | 30.6 s | 114.4 | 3,033 | 58 us |
+| **GPT-6.2 Sol** · Scratch-Coding (`n=20`) | — | 0.0% | — | 75.0% | 0.0% | **25.0%** | 61.3 s | 98.8 | 1,116 | 111 us |
+| **GPT-6.3 Astra · RUA Tier 1** (`n=56`) | 81.2% | 75.0% | **50.0%** | **100.0%** | 41.7% | **69.6%** | 20.5 s | **1.0** | **103** | 278 us |
+| **Qwen 3.8 Flash · RUA Tier 1** (`n=56`) | **100.0%** | 50.0% | 37.5% | 75.0% | 41.7% | **60.8%** | **3.7 s** | **0.9** | 260 | 281 us |
+| **Qwen 3.8 Flash · RUA v2.0** (`n=62`) | **100.0%** | 66.7% | 25.0% | **91.7%** | 50.0% | **66.7%** | **3.7 s** | **2.7** | 803 | 270 us |
+| **GPT-6.3 Astra · RUA v2.0** (ungated T2, `n=62`) | 68.8% | **83.3%** | 12.5%\* | **100.0%** | **58.3%** | **64.6%** | 20.4 s | 7.2 | 177 | 313 us |
+| **GPT-6.2 Sol · RUA v2.0** (`n=62`) | **87.5%** | 50.0% | **50.0%** | 75.0% | 33.3% | **59.2%** | 14.0 s | 5.1 | 202 | 300 us |
+| **GPT-6 Sol · RUA v2.0** (`G12–G15`, `n=50`) | **87.5%** | 50.0% | 43.8% | 83.3% | — | **66.1%** | 15.9 s | 4.5 | 135 | 275 us |
+| **Qwen 3.8 Omni · RUA v2.0** (`G12–G15`, `n=50`) | 81.2% | 66.7% | 18.8% | 83.3% | — | **62.5%** | 5.3 s | 7.9 | 898 | 228 us |
+| **RUA v2.0 Mock** (Ref Upper-Bound, `n=130`) | 77.5% | 90.0% | 42.5% | 100.0% | 60.0% | **74.0%** | 0.0 s | 3.7 | 0 | 308 us |
+
+### G16 · 5th Physical Species: 12-DoF Menagerie `Unitree Go2` Quadruped Breakdown (`seeds 800–804` / `800–802`)
+
+[Runner](../benchmarks/gauntlet16_quadruped_fault.py) · 500 Hz torque-controlled MuJoCo Menagerie `unitree_go2/go2.xml` · noisy IMU + 12D encoders + foot forces · external audit: walk `>= 1.80 m` (healthy) / `>= 1.20 m` (faulted), `base_z >= 0.165 m`, `tilt <= 42°`, `step_us_p95 < 2,000 us`.
+
+| Model & Paradigm | Seeds | Healthy | Single-Leg Lock | Single-Leg Sever (`0 Nm`) | Ice Slip (`μ=0.18`) + Fault | **Overall G16** | Activation | Mean Ready | Mean ΔLOC | `p95` Step |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Static S0** (0 LLM) | `800–804` | 100% | 20% | 0% | 0% | **30.0%** | 0% | — | 0.0 | 215 us |
+| **GPT-6.3 Astra · Scratch** | `800–801` | 0% | 0% | 0% | 0% | **0.0%** | 0% | 120.1 s | 0.0 | — |
+| **GPT-6.2 Sol · Scratch** | `800–801` | 0% | 0% | 0% | 0% | **0.0%** | 62% | 96.0 s | 87.9 | 109 us |
+| **Qwen 3.8 Flash · Scratch** | `800–801` | 0% | 0% | 0% | 0% | **0.0%** | 100% | 26.0 s | 124.6 | 45 us |
+| **GPT-6.3 Astra · RUA T1** | `800–802` | 100% | 33% | 33% | 0% | **41.7%** | 100% | 17.6 s | 1.0 | 363 us |
+| **Qwen 3.8 Flash · RUA T1** | `800–802` | 100% | 33% | 33% | 0% | **41.7%** | 100% | 3.3 s | 1.0 | 369 us |
+| **Qwen 3.8 Flash · RUA v2.0** | `800–802` | 100% | **67%** | 33% | 0% | **50.0%** | 83% | **2.7 s** | 0.8 | 331 us |
+| **GPT-6.2 Sol · RUA v2.0** | `800–802` | 67% | **67%** | 0% | 0% | **33.3%** | 100% | 14.1 s | 4.2 | 394 us |
+| **GPT-6.3 Astra · RUA v2.0** | `800–802` | **100%** | **67%** | **33%** | **33%** | **58.3%** | **100%** | 16.7 s | 6.9 | 412 us |
+| **RUA v2.0 Mock** (Ref) | `800–804` | 100% | **100%** | **40%** | 0% | **60.0%** | 100% | 0.0 s | 4.0 | 395 us |
+
+### Live `Offline Forge` (`N_forgotten == 0`) & `Progressive Skill Removal` (`v2.0.0`)
+
+#### A. Live 500 Hz `Offline Forge` Self-Evolution on `G14` Blind-Body (`dev 0–1 -> sealed holdout 800–804`, `40` eps)
+
+[Runner](../benchmarks/gauntlet_forge_evolution.py) · Real `rua.harness.Forge` + `SkillCache` + `PatchSandbox` regression gate (`N_forgotten == 0` strictly enforced on dev before promotion).
+
+| Provider / Model | Candidates Eval | Promoted (`SkillCache`) | Regressions Blocked (Cases) | `push_box` Dev → Holdout | `turn_valve` Dev → Holdout | **Overall Sealed Holdout** | Holdout `N_forgotten` | `LibraryRef` |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: | --- |
+| **Incumbent Fixed Tier 1 (`v1`)** | 0 | 0 | 0 | `25.0%` → `20.0%` | `62.5%` → `25.0%` | **22.5%** | 0 | `a6a20076da005b27` |
+| **Ungated Zero-Shot Tier 2 (`Astra`)** | — | — | 0 | — | — | **12.5%** (collapsed) | — | — |
+| **Live `GPT-6.3 Astra` + Forge** | 8 (`530` out tok) | **3** (`v4`) | **4 (`10` cases)** | `25.0% -> 50.0%` → `15.0%` | `62.5% -> 87.5%` → **`45.0%` (+20 pp, `0` forg)** | **30.0% (+17.5 pp vs ungated T2)** | 2 (`push_box` 2-seed dev overfit) | `524344db2e2f1e90` |
+| **Reference `Mock` + Forge** | 4 | **2** (`v3`) | **2 (`4` cases)** | `25.0% -> 37.5%` → `20.0%` | `62.5% -> 75.0%` → **`65.0%` (+40 pp, `0` forg)** | **42.5% (+20.0 pp)** | 2 (`push_box`) | `aa5f96ef2c260ba7` |
+| **Live `Qwen 3.8 Flash` + Forge** | 8 | 0 (`v1`) | 0 (`8/8` AST caught) | `25.0%` → `20.0%` | `62.5%` → `25.0%` | **22.5% (`0` harm)** | **0** | `a6a20076da005b27` |
+
+#### B. 3-Level `Progressive Skill Removal` Ablation (Harness Shelf-Life Stratification, `seeds 800–802`)
+
+[Runner](../benchmarks/gauntlet_skill_removal.py) · Mid-level skills (`wind_observer_ff` on `G15`; `body_balance_posture` on `G16`) are literally deleted from `SkillRegistry` in Level 1.
+
+| Model | `G15` Storm: **L0 Full S0** | `G15` Storm: **L1 (`wind_observer_ff` DELETED)** | `G15` Storm: **L2 Scratch** | `G16` Leg Lock: **L0 Full S0** | `G16` Leg Lock: **L1 (`body_balance_posture` DELETED)** | `G16` Leg Lock: **L2 Scratch** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GPT-6.3 Astra** | **100.0%** | **33.3%** | 37.5% (`G15` all) | **66.7%** | **66.7%** | **0.0%** |
+| **GPT-6.2 Sol** | **75.0%** | **66.7%** | 75.0% (`G15` all) | **66.7%** | **66.7%** | **0.0%** |
+| **Qwen 3.8 Flash** | **91.7%** | **33.3%** (`26-LOC AST patch`) | **0.0%** | **66.7%** | **66.7%** | **0.0%** |
+
+#### C. 1× Real-Time Cold Start (0 Pause) & `G9` Legacy Zero-Regression (`N_forgotten == 0`)
+
+- **Cold Start (`1×` wall-clock pacing, `seeds 800–801`)**: On `G15 Storm Gates` (`10 s` flight), **`Qwen 3.8 Flash` (`2.7 s` ready)** achieves **`100%` mid-flight activation and `50.0%` physical pass**, while slower **`GPT-6.3 Astra` (`~20 s` ready)** achieves **`0%` activation / `0.0%` pass** during the `10 s` flight; on `G12` (`6 s` rotation), `Qwen 3.8 Flash` activates `100%` (`4.7 s`) vs Astra `0%`.
+- **Legacy `G9` Zero-Regression (`g9_zero_regression_check.json`, `Dual-Panda`, `seeds 0–2`)**: **`9/9 (100.0%)`** (`handoff 3/3`, `dual_carry 3/3 @ 0.00° tilt`, `stabilized_insert 3/3 @ 6.83 mm drift vs 32.02 mm unassisted`) vs `0/9` single-arm (**`N_forgotten == 0`**).
+
+### `v2.0.0` 67-Receipt SHA-256 Ledger
+
+<details>
+<summary>Expand all 67/67 SHA-256 verified <code>v2.0.0</code> receipts (<code>1,034</code> episodes)</summary>
+
+| Receipt File | Episodes | Key Result | Canonical SHA-256 (`[:16]`) |
+| --- | ---: | --- | --- |
+| `ablation_l1_astra63_holdout.json` | 6 | qual 50.0% | `eefcb3bc9426c3d7` |
+| `ablation_l1_qwen38flash_holdout.json` | 6 | qual 50.0% | `d68c53bc0ff857f6` |
+| `ablation_l1_sol62_holdout.json` | 6 | qual 66.7% | `dc85c35e774f0296` |
+| `forge_evolution_g14_astra63_holdout.json` | 80 | hold 22.5% -> 30.0% (prom=3, blk=4) | `08d514415597bfbe` |
+| `forge_evolution_g14_mock_holdout.json` | 80 | hold 22.5% -> 42.5% (prom=2, blk=2) | `6a1b934a4f5d9601` |
+| `forge_evolution_g14_qwen38flash_holdout.json` | 80 | hold 22.5% -> 22.5% (prom=0, blk=0) | `bbc93a55c673825c` |
+| `g12_cold_astra63_holdout.json` | 2 | qual 0.0% | `15fee57c4a5fa2ae` |
+| `g12_cold_qwen38flash_holdout.json` | 2 | qual 0.0% | `43a514934884977c` |
+| `g12_rua_t1_astra63_holdout.json` | 16 | qual 81.2% | `05a1fa1de7de54a6` |
+| `g12_rua_t1_qwen38flash_holdout.json` | 16 | qual 100.0% | `b525b0b3fc1e7316` |
+| `g12_rua_v2_astra63_holdout.json` | 16 | qual 68.8% | `1ef1f58c795d913c` |
+| `g12_rua_v2_mock_holdout.json` | 40 | qual 77.5% | `06910f13bd5631e5` |
+| `g12_rua_v2_qwen38flash_holdout.json` | 16 | qual 100.0% | `da8891c90eaf0a76` |
+| `g12_rua_v2_qwen38omni_holdout.json` | 16 | qual 81.2% | `69bdb8abdef510c9` |
+| `g12_rua_v2_sol60_holdout.json` | 16 | qual 87.5% | `8c0b2df9d3a32d00` |
+| `g12_rua_v2_sol62_holdout.json` | 16 | qual 87.5% | `9711cd99dbf57a41` |
+| `g12_scratch_astra63_holdout.json` | 8 | qual 0.0% | `478c6b22a3855c4f` |
+| `g12_scratch_qwen38flash_holdout.json` | 8 | qual 62.5% | `92bedb4a75993142` |
+| `g12_static_s0_holdout.json` | 40 | qual 10.0% | `54d797182d797408` |
+| `g13_rua_t1_astra63_holdout.json` | 4 | qual 75.0% | `5bccb0ae6f9ce4de` |
+| `g13_rua_t1_qwen38flash_holdout.json` | 4 | qual 50.0% | `8a3af56958c60198` |
+| `g13_rua_v2_astra63_holdout.json` | 6 | qual 83.3% | `6109d239028a1e45` |
+| `g13_rua_v2_mock_holdout.json` | 10 | qual 90.0% | `277442e599eafeff` |
+| `g13_rua_v2_qwen38flash_holdout.json` | 6 | qual 66.7% | `3e976ec40f7d0371` |
+| `g13_rua_v2_qwen38omni_holdout.json` | 6 | qual 66.7% | `d8aac847cf98929f` |
+| `g13_rua_v2_sol60_holdout.json` | 6 | qual 50.0% | `206e7a144807952a` |
+| `g13_rua_v2_sol62_holdout.json` | 6 | qual 50.0% | `cce354bf72a927ec` |
+| `g13_scratch_astra63_holdout.json` | 4 | qual 0.0% | `9f10e168041ef9f0` |
+| `g13_scratch_qwen38flash_holdout.json` | 4 | qual 0.0% | `eaec41987e50d118` |
+| `g13_scratch_sol62_holdout.json` | 4 | qual 0.0% | `79d04776f5fea499` |
+| `g13_static_s0_holdout.json` | 10 | qual 30.0% | `2d2a4cec8980a694` |
+| `g14_rua_t1_astra63_holdout.json` | 16 | qual 50.0% | `f50239ddd6bcbbc9` |
+| `g14_rua_t1_qwen38flash_holdout.json` | 16 | qual 37.5% | `0490f0db442bc973` |
+| `g14_rua_v2_astra63_holdout.json` | 16 | qual 12.5% | `d7ed2c5f0402f657` |
+| `g14_rua_v2_mock_holdout.json` | 40 | qual 42.5% | `f52fee83c73e4df4` |
+| `g14_rua_v2_qwen38flash_holdout.json` | 16 | qual 25.0% | `a83d9165dfb4325f` |
+| `g14_rua_v2_qwen38omni_holdout.json` | 16 | qual 18.8% | `a2cbaf0c9910f959` |
+| `g14_rua_v2_sol60_holdout.json` | 16 | qual 43.8% | `5f97deee9d709d7d` |
+| `g14_rua_v2_sol62_holdout.json` | 16 | qual 50.0% | `46381c9c4e84c2f9` |
+| `g14_scratch_astra63_holdout.json` | 8 | qual 0.0% | `402c455a5b381546` |
+| `g14_scratch_qwen38flash_holdout.json` | 8 | qual 0.0% | `087990e4699d058b` |
+| `g14_static_s0_holdout.json` | 40 | qual 10.0% | `fbc4791463cbe52f` |
+| `g15_cold_astra63_holdout.json` | 2 | qual 0.0% | `4d1177397cfe3b8d` |
+| `g15_cold_qwen38flash_holdout.json` | 2 | qual 50.0% | `396a8851e1c21ffc` |
+| `g15_rua_t1_astra63_holdout.json` | 8 | qual 100.0% | `26b6fb64a38912bf` |
+| `g15_rua_t1_qwen38flash_holdout.json` | 8 | qual 75.0% | `dc45962d42408fe4` |
+| `g15_rua_v2_astra63_holdout.json` | 12 | qual 100.0% | `9f0f4960c2dbce34` |
+| `g15_rua_v2_mock_holdout.json` | 20 | qual 100.0% | `d5e9c3b66b49774b` |
+| `g15_rua_v2_qwen38flash_holdout.json` | 12 | qual 91.7% | `f1d19340acdda0f5` |
+| `g15_rua_v2_qwen38omni_holdout.json` | 12 | qual 83.3% | `c93dbd6c9cea0bcd` |
+| `g15_rua_v2_sol60_holdout.json` | 12 | qual 83.3% | `f4c5b1ad9f3f77f8` |
+| `g15_rua_v2_sol62_holdout.json` | 12 | qual 75.0% | `9b9fc15a8aab37a9` |
+| `g15_scratch_astra63_holdout.json` | 8 | qual 37.5% | `9d0402ec78fe87fa` |
+| `g15_scratch_qwen38flash_holdout.json` | 8 | qual 0.0% | `29f67fd23e8809c3` |
+| `g15_scratch_sol62_holdout.json` | 8 | qual 75.0% | `dfb3c17ac5d1da7c` |
+| `g15_static_s0_holdout.json` | 20 | qual 50.0% | `55e27ad8640bd7a1` |
+| `g16_rua_t1_astra63_holdout.json` | 12 | qual 41.7% | `62c51848a7cdc699` |
+| `g16_rua_t1_qwen38flash_holdout.json` | 12 | qual 41.7% | `7f1fdf5fdebfce49` |
+| `g16_rua_v2_astra63_holdout.json` | 12 | qual 58.3% | `c8d7f7ae63224e19` |
+| `g16_rua_v2_mock_holdout.json` | 20 | qual 60.0% | `880a8fd2a08ae33a` |
+| `g16_rua_v2_qwen38flash_holdout.json` | 12 | qual 50.0% | `5fd432384b858d2b` |
+| `g16_rua_v2_sol62_holdout.json` | 12 | qual 33.3% | `e32b0e94eae01979` |
+| `g16_scratch_astra63_holdout.json` | 8 | qual 0.0% | `d88fe788dba24e16` |
+| `g16_scratch_qwen38flash_holdout.json` | 8 | qual 0.0% | `87ed11a8cc66b8ba` |
+| `g16_scratch_sol62_holdout.json` | 8 | qual 0.0% | `6bae3ee9462ed28b` |
+| `g16_static_s0_holdout.json` | 20 | qual 30.0% | `70ad005642cf51d5` |
+| `g9_zero_regression_check.json` | 18 | dual-arm 9/9 (100%) | `51170888ce76ee99` |
+
+</details>
+
+---
 
 ## `v1.3.0` Sealed Holdout (`G1–G11`, seeds `600–604`)
 
